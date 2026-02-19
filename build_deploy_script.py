@@ -1,0 +1,302 @@
+import base64
+import io
+import textwrap
+import zipfile
+from pathlib import Path
+
+
+ROOT_DIR = Path(__file__).parent
+PACKAGE_DIR = ROOT_DIR / "snowBench"
+OUT_FILE = ROOT_DIR / "deploy_script.py"
+
+
+TEMPLATE = """import argparse
+import base64
+import io
+import os
+import runpy
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+
+
+# Self-extracting, single-file deploy script.
+# Contains an embedded ZIP payload with the `snowBench` package (incl. vendored deps).
+
+
+PAYLOAD_B64 = r'''\
+__PAYLOAD_B64__
+'''
+
+
+README_MD = r'''# SnowBench (Snowflow-Benchmark)
+
+This folder is a **self-contained benchmarking bundle** for comparing S3 upload performance across:
+
+- `rclone`
+- `s5cmd`
+- `snowplowGo` (your binary)
+- `snowplowRust` (your binary)
+- `snowplowJava` (your JAR)
+
+The benchmark runner is the Python script: `snowBench/snowBench.py`.
+
+For convenience, this bundle also contains a **root-level launcher**: `run_snowbench.py`.
+
+## Quick start
+
+1) **Enter this folder** (the extracted directory)
+
+- Linux/macOS:
+  ```
+  cd snowBench_deploy
+  ```
+- Windows (PowerShell):
+  ```
+  cd .\\snowBench_deploy
+  ```
+
+2) **Place SnowPlow tools** into `snowplow/`
+
+- `snowplow/snowplowGo` (or `snowplowGo.exe` on Windows)
+- `snowplow/snowplowRust` (or `snowplowRust.exe` on Windows)
+- `snowplow/SnowPlow-1.0-SNAPSHOT-jar-with-dependencies.jar`
+
+3) **Run the benchmark UI**
+
+Recommended (works from any current directory):
+
+- Linux/macOS:
+  ```
+  python3 run_snowbench.py
+  ```
+- Windows:
+  ```
+  python run_snowbench.py
+  ```
+
+Alternative (directly run the benchmark script):
+
+- Linux/macOS:
+  ```
+  python3 snowBench/snowBench.py
+  ```
+- Windows:
+  ```
+  python snowBench\\snowBench.py
+  ```
+
+Then follow the prompts:
+
+1. Enter S3 credentials + endpoint URL + region (only needed the first time)
+2. Select tools to benchmark (must select at least 1)
+3. Select tests to run (must select at least 1)
+4. Select warmups and benchmark runs
+
+## Running another benchmark later
+
+Just run the launcher again:
+
+- `python3 run_snowbench.py` (Linux/macOS)
+- `python run_snowbench.py` (Windows)
+
+You can also run it from **any working directory** by calling the launcher via an absolute path, e.g.:
+
+- Linux/macOS:
+  ```
+  python3 /path/to/snowBench_deploy/run_snowbench.py
+  ```
+- Windows (PowerShell):
+  ```
+  python C:\\path\\to\\snowBench_deploy\\run_snowbench.py
+  ```
+
+Notes:
+
+- Your S3 config is saved in `bench_config.json`, so you will **not** be prompted again unless you delete that file.
+- Reports are saved under `reports/<timestamp>/` as `<test>.md` and `<test>.json`.
+
+## What the script is doing (high level)
+
+On each run, `snowBench/snowBench.py` will:
+
+1. **Create/ensure local folders** exist:
+   - `tools/` (downloaded helper tools)
+   - `snowplow/` (where you place your SnowPlow binaries/JAR)
+   - `reports/` (benchmark reports)
+
+2. **Ask for S3 configuration** (only on first run) and store it in `bench_config.json`.
+
+3. **Download required tools** into `tools/` if they are missing:
+   - `hyperfine` (benchmark harness)
+   - `rclone`
+   - `s5cmd`
+   - a local Java runtime (Temurin/OpenJDK 25)
+
+4. **Write tool config files** based on your S3 settings:
+   - `snowplow/config.json` next to `snowplowGo` / `snowplowRust`
+   - `snowplow/SnowPlow.properties` next to the Java JAR
+   - `rclone.conf` in the bundle root with a Ceph S3 remote named `lumio`
+   - environment variables for `s5cmd`
+
+5. **Generate test data** (only if missing):
+   - Runs `snowplowJava --genTestSet 2` to create `testData2/`
+   - This can take a while (sometimes **10s of minutes**) depending on machine/network.
+
+6. **Run hyperfine benchmarks** for the tools/tests you selected.
+
+### About bucket handling (`bench-bucket`)
+
+For fair runs:
+
+- Before each hyperfine run (warmup/measurement), the script purges the bucket so the benchmark starts from a clean slate.
+- After each run, it purges again so the environment is clean.
+- The bucket is expected to be created by the tool under test.
+- `s5cmd` does not create buckets, so the benchmark command for `s5cmd` includes a bucket creation step.
+
+## Troubleshooting
+
+- **Permission denied for `snowplowGo` / `snowplowRust` on Linux**: ensure the binaries are executable (`chmod +x snowplow/snowplowGo snowplow/snowplowRust`). The script will try to fix this automatically.
+- **S3 config wrong**: edit or delete `bench_config.json` and re-run.
+- **Need tool output for debugging**: hyperfine hides tool output by default. If you need to debug a failing tool, re-run after temporarily enabling `--show-output` in the script.
+'''
+
+
+def _decode_payload() -> bytes:
+    return base64.b64decode(PAYLOAD_B64.encode("ascii"))
+
+
+def extract_to(target_dir: Path, force: bool) -> None:
+    target_dir = Path(target_dir)
+    if target_dir.exists():
+        if not force:
+            raise FileExistsError(
+                "Target directory already exists: "
+                + str(target_dir)
+                + ". Use --force to overwrite."
+            )
+        shutil.rmtree(target_dir)
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    payload_bytes = _decode_payload()
+    with zipfile.ZipFile(io.BytesIO(payload_bytes), "r") as zf:
+        zf.extractall(target_dir)
+
+    for d in ("snowplow", "tools", "reports"):
+        (target_dir / d).mkdir(parents=True, exist_ok=True)
+
+    # Write a usage README into the root of the deployed folder.
+    # Note: This code is executed at deploy-time (not inside deploy_script.py), so use a real newline.
+    (target_dir / "README.md").write_text(README_MD + "\n", encoding="utf-8")
+
+    # Write a root-level launcher so the bundle can be started from any current directory
+    # without having to refer to `snowBench/snowBench.py` explicitly.
+    launcher = r'''#!/usr/bin/env python3
+import os
+import runpy
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent
+    sys.path.insert(0, str(root))
+    os.chdir(root)
+    # Forward all args to the SnowBench app.
+    sys.argv = ["snowBench"] + sys.argv[1:]
+    runpy.run_module("snowBench", run_name="__main__")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+    launcher_path = target_dir / "run_snowbench.py"
+    # Write a trailing newline at EOF for the launcher (real newline).
+    launcher_path.write_text(launcher, encoding="utf-8")
+
+    # Best-effort: mark executable on POSIX.
+    try:
+        launcher_path.chmod(0o755)
+    except Exception:
+        pass
+
+
+def run_benchmark(extracted_root: Path, argv: list[str]) -> None:
+    extracted_root = Path(extracted_root).absolute()
+    sys.path.insert(0, str(extracted_root))
+    os.chdir(extracted_root)
+    sys.argv = ["snowBench"] + argv
+    runpy.run_module("snowBench", run_name="__main__")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Self-extracting deploy script for Snowflow-Benchmark."
+    )
+    parser.add_argument(
+        "--target",
+        default="snowBench_deploy",
+        help="Directory to extract into (default: ./snowBench_deploy)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite --target if it already exists.",
+    )
+    parser.add_argument(
+        "--no-run",
+        action="store_true",
+        help="Only extract, do not start the benchmark UI.",
+    )
+    parser.add_argument(
+        "snowbench_args",
+        nargs=argparse.REMAINDER,
+        help="Arguments forwarded to the benchmark app (after a --).",
+    )
+    args = parser.parse_args()
+
+    target_dir = Path(args.target)
+    extract_to(target_dir, force=args.force)
+    print("Extracted benchmark bundle to: " + str(target_dir.absolute()))
+
+    if args.no_run:
+        return 0
+
+    forwarded = args.snowbench_args
+    if forwarded and forwarded[0] == "--":
+        forwarded = forwarded[1:]
+    run_benchmark(target_dir, forwarded)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+def build_payload_b64() -> str:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(
+        buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zf:
+        for p in PACKAGE_DIR.rglob("*"):
+            if p.is_file():
+                zf.write(p, p.relative_to(ROOT_DIR).as_posix())
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return "\n".join(textwrap.wrap(b64, 120))
+
+
+def main() -> None:
+    if not PACKAGE_DIR.exists():
+        raise SystemExit(f"Missing package directory: {PACKAGE_DIR}")
+
+    payload = build_payload_b64()
+    OUT_FILE.write_text(TEMPLATE.replace("__PAYLOAD_B64__", payload), encoding="utf-8")
+    print(f"Wrote {OUT_FILE} ({OUT_FILE.stat().st_size} bytes)")
+
+
+if __name__ == "__main__":
+    main()

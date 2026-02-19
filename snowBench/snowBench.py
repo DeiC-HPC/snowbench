@@ -1,0 +1,594 @@
+import os
+import sys
+import json
+import subprocess
+import shutil
+import zipfile
+import platform
+import datetime
+from pathlib import Path
+
+# Add current directory to path for questionary (bundled)
+sys.path.insert(0, str(Path(__file__).parent))
+
+import questionary
+
+# Constants
+# Anchor all paths to the bundle root (parent of this `snowBench/` package) so behavior is
+# stable regardless of the current working directory.
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+CONFIG_FILE = BASE_DIR / "bench_config.json"
+TOOLS_DIR = BASE_DIR / "tools"
+TEST_DATA_DIR = BASE_DIR / "testData2"
+REPORTS_DIR = BASE_DIR / "reports"
+SNOWPLOW_DIR = BASE_DIR / "snowplow"
+BUCKET_NAME = "bench-bucket"
+
+# Tool specific details
+RCLONE_CONFIG_NAME = "lumio"
+
+# URL for downloading (placeholders for now, will refine)
+HYPERFINE_URLS = {
+    "Windows": "https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine-v1.19.0-x86_64-pc-windows-msvc.zip",
+    "Linux": "https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine-v1.19.0-x86_64-unknown-linux-musl.tar.gz"
+}
+RCLONE_URLS = {
+    "Windows": "https://downloads.rclone.org/v1.69.1/rclone-v1.69.1-windows-amd64.zip",
+    "Linux": "https://downloads.rclone.org/v1.69.1/rclone-v1.69.1-linux-amd64.zip"
+}
+S5CMD_URLS = {
+    "Windows": "https://github.com/peak/s5cmd/releases/download/v2.2.2/s5cmd_2.2.2_Windows-64bit.zip",
+    "Linux": "https://github.com/peak/s5cmd/releases/download/v2.2.2/s5cmd_2.2.2_Linux-64bit.tar.gz"
+}
+JRE_URLS = {
+    "Windows": "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.2%2B10/OpenJDK25U-jdk_x64_windows_hotspot_25.0.2_10.zip",
+    "Linux": "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.2%2B10/OpenJDK25U-jdk_x64_linux_hotspot_25.0.2_10.tar.gz"
+}
+
+class BenchmarkingApp:
+    def __init__(self):
+        self.config = {}
+        self.os_type = platform.system()
+        self.tools_paths = {}
+        
+        # Ensure directories exist
+        TOOLS_DIR.mkdir(exist_ok=True)
+        SNOWPLOW_DIR.mkdir(exist_ok=True)
+        REPORTS_DIR.mkdir(exist_ok=True)
+
+    def load_config(self):
+        if CONFIG_FILE.exists():
+            with open(CONFIG_FILE, 'r') as f:
+                self.config = json.load(f)
+            return True
+        return False
+
+    def save_config(self):
+        with open(CONFIG_FILE, 'w') as f:
+            json.dump(self.config, f, indent=4)
+
+    def prompt_config(self):
+        print("S3 Configuration is missing. Please provide the following details:")
+        self.config['s3_access_key'] = questionary.text("S3 Access Key:").ask()
+        self.config['s3_secret_key'] = questionary.password("S3 Secret Key:").ask()
+        self.config['s3_url'] = questionary.text("S3 URL (e.g., https://s3.example.com):").ask()
+        self.config['s3_region'] = questionary.text("S3 Region:", default="us-east-1").ask()
+        self.save_config()
+
+    def download_and_extract(self, name, urls):
+        url = urls.get(self.os_type)
+        if not url:
+            print(f"Unsupported OS for {name}: {self.os_type}")
+            return None
+
+        target_dir = TOOLS_DIR / name
+        if target_dir.exists() and any(target_dir.iterdir()):
+            return target_dir
+
+        target_dir.mkdir(exist_ok=True)
+        print(f"Downloading {name} from {url}...")
+        import urllib.request
+        try:
+            filename = TOOLS_DIR / f"{name}_download"
+            # Using a more robust download (with headers if needed, though here simple should work)
+            opener = urllib.request.build_opener()
+            opener.addheaders = [('User-agent', 'Mozilla/5.0')]
+            urllib.request.install_opener(opener)
+            urllib.request.urlretrieve(url, filename)
+        except Exception as e:
+            print(f"Failed to download {name}: {e}")
+            if target_dir.exists(): shutil.rmtree(target_dir)
+            return None
+
+        print(f"Extracting {name}...")
+        try:
+            if url.endswith(".zip"):
+                with zipfile.ZipFile(filename, 'r') as zip_ref:
+                    zip_ref.extractall(target_dir)
+            elif url.endswith(".tar.gz") or url.endswith(".tgz"):
+                import tarfile
+                with tarfile.open(filename, "r:gz") as tar_ref:
+                    tar_ref.extractall(target_dir)
+        except Exception as e:
+            print(f"Failed to extract {name}: {e}")
+            if target_dir.exists(): shutil.rmtree(target_dir)
+            return None
+        finally:
+            if filename.exists(): filename.unlink()
+        
+        return target_dir
+
+    def ensure_tool(self, tool_key, urls, exe_name):
+        # Try to use an already downloaded tool first
+        tool_dir = TOOLS_DIR / tool_key
+        exe_path = self.find_executable(tool_dir if tool_dir.exists() else None, exe_name)
+        if exe_path:
+            self.tools_paths[tool_key] = exe_path
+            return
+
+        # If not found, download and extract
+        extracted_dir = self.download_and_extract(tool_key, urls)
+        exe_path = self.find_executable(extracted_dir, exe_name)
+        if exe_path:
+            self.tools_paths[tool_key] = exe_path
+            return
+
+        # If the download/extract produced a folder but still no executable, retry once from scratch
+        if extracted_dir and Path(extracted_dir).exists():
+            shutil.rmtree(extracted_dir, ignore_errors=True)
+            extracted_dir = self.download_and_extract(tool_key, urls)
+            exe_path = self.find_executable(extracted_dir, exe_name)
+            if exe_path:
+                self.tools_paths[tool_key] = exe_path
+                return
+
+        self.tools_paths[tool_key] = None
+
+    def setup_tools(self):
+        # Download missing tools
+        self.ensure_tool("hyperfine", HYPERFINE_URLS, "hyperfine")
+        self.ensure_tool("rclone", RCLONE_URLS, "rclone")
+        self.ensure_tool("s5cmd", S5CMD_URLS, "s5cmd")
+        self.ensure_tool("java", JRE_URLS, "java")
+
+        # Validate mandatory tools
+        mandatory_missing = []
+        if not self.tools_paths.get('hyperfine'): mandatory_missing.append("hyperfine")
+        if not self.tools_paths.get('rclone'): mandatory_missing.append("rclone")
+        
+        if mandatory_missing:
+            print(f"\nError: Mandatory tools are missing: {', '.join(mandatory_missing)}")
+            print("Please ensure they can be downloaded or are present in the 'tools' folder.")
+            sys.exit(1)
+
+    def find_executable(self, search_dir, name):
+        if not search_dir: return None
+        ext = ".exe" if self.os_type == "Windows" else ""
+        for p in search_dir.rglob(f"{name}{ext}"):
+            if self.os_type == "Windows":
+                # Use an absolute path so it still works when subprocess is run with a different cwd.
+                return str(p.resolve())
+
+            if os.access(p, os.X_OK):
+                # Use an absolute path so it still works when subprocess is run with a different cwd.
+                return str(p.resolve())
+
+            # Some archives/extractions may lose the executable bit; try to fix it.
+            try:
+                p.chmod(0o755)
+            except Exception:
+                pass
+
+            if os.access(p, os.X_OK):
+                # Use an absolute path so it still works when subprocess is run with a different cwd.
+                return str(p.resolve())
+        return None
+
+    def check_snowplow_tools(self):
+        tools = {
+            "snowplowGo": SNOWPLOW_DIR / ("snowplowGo.exe" if self.os_type == "Windows" else "snowplowGo"),
+            "snowplowRust": SNOWPLOW_DIR / ("snowplowRust.exe" if self.os_type == "Windows" else "snowplowRust"),
+            "snowplowJava": SNOWPLOW_DIR / "SnowPlow-1.0-SNAPSHOT-jar-with-dependencies.jar"
+        }
+        
+        while True:
+            missing = []
+            for name, path in tools.items():
+                if not path.exists():
+                    missing.append(name)
+                else:
+                    # On Unix-like systems ensure the SnowPlow binaries are executable to avoid
+                    # errors like: "sh: 1: snowplow/snowplowGo: Permission denied"
+                    if self.os_type != "Windows" and name in ("snowplowGo", "snowplowRust"):
+                        if not os.access(path, os.X_OK):
+                            try:
+                                path.chmod(0o755)
+                            except Exception:
+                                pass
+
+                        if not os.access(path, os.X_OK):
+                            missing.append(name)
+                            continue
+
+                    # Store absolute paths so commands keep working even if executed with a different cwd.
+                    self.tools_paths[name] = str(path.resolve())
+            
+            if not missing:
+                return True
+
+            print(f"\nWarning: The following SnowPlow tools are missing from {SNOWPLOW_DIR.absolute()}:")
+            for m in missing:
+                print(f" - {m}")
+            
+            action = questionary.select(
+                "SnowPlow tools are missing. What would you like to do?",
+                choices=[
+                    "Open the folder to place the binaries",
+                    "I have placed them, check again",
+                    "Skip for now (some tools might not work)"
+                ]
+            ).ask()
+
+            if action == "Open the folder to place the binaries":
+                self.open_folder(SNOWPLOW_DIR)
+            elif action == "I have placed them, check again":
+                continue
+            elif action == "Skip for now (some tools might not work)":
+                return False
+
+    def open_folder(self, path):
+        path = Path(path).absolute()
+        if self.os_type == "Windows":
+            os.startfile(path)
+        elif self.os_type == "Darwin":
+            subprocess.run(["open", str(path)])
+        else:
+            subprocess.run(["xdg-open", str(path)])
+
+    def configure_tools(self):
+        # snowplowGo and snowplowRust: config.json next to executable
+        config_json = {
+            "s3_access_key": self.config['s3_access_key'],
+            "s3_secret_key": self.config['s3_secret_key'],
+            "s3_url": self.config['s3_url']
+        }
+        for tool in ["snowplowGo", "snowplowRust"]:
+            if tool in self.tools_paths:
+                conf_path = Path(self.tools_paths[tool]).parent / "config.json"
+                with open(conf_path, 'w') as f:
+                    json.dump(config_json, f, indent=4)
+
+        # snowplowJava: SnowPlow.properties
+        if "snowplowJava" in self.tools_paths:
+            prop_path = Path(self.tools_paths["snowplowJava"]).parent / "SnowPlow.properties"
+            with open(prop_path, 'w') as f:
+                f.write(f"s3.accessKey={self.config['s3_access_key']}\n")
+                f.write(f"s3.secretKey={self.config['s3_secret_key']}\n")
+                f.write(f"s3.url={self.config['s3_url']}\n")
+
+        # Rclone: rclone.conf
+        rclone_conf = BASE_DIR / "rclone.conf"
+        with open(rclone_conf, 'w') as f:
+            f.write(f"[{RCLONE_CONFIG_NAME}]\n")
+            f.write("type = s3\n")
+            f.write("provider = Ceph\n")
+            f.write(f"access_key_id = {self.config['s3_access_key']}\n")
+            f.write(f"secret_access_key = {self.config['s3_secret_key']}\n")
+            f.write(f"endpoint = {self.config['s3_url']}\n")
+            f.write(f"region = {self.config['s3_region']}\n")
+        self.rclone_config_path = str(rclone_conf.absolute())
+        
+        # Save config for s5cmd to environment variables
+        self.env = os.environ.copy()
+        self.env['S3_ENDPOINT_URL'] = self.config['s3_url']
+        self.env['AWS_REGION'] = self.config['s3_region']
+        self.env['AWS_ACCESS_KEY_ID'] = self.config['s3_access_key']
+        self.env['AWS_SECRET_ACCESS_KEY'] = self.config['s3_secret_key']
+
+    def wrap_command_with_cwd(self, command: str, cwd: Path) -> str:
+        """Wrap a command string so it runs with a specific working directory.
+
+        SnowPlow tools load their config files via relative paths (e.g. `./config.json`
+        or `./SnowPlow.properties`). When executed from a different directory (like the
+        project root via `hyperfine`), they fail to find their config.
+        """
+        cwd = Path(cwd).absolute()
+        if self.os_type == "Windows":
+            # Escape for PowerShell single-quoted strings.
+            # In PowerShell, single quotes are escaped by doubling them.
+            safe_cwd = str(cwd).replace("'", "''")
+            # Hyperfine uses PowerShell by default on Windows. Use a nested PowerShell
+            # invocation to reliably set the working directory for the command.
+            # Note: we keep the outer command a single string, as required by hyperfine.
+            return (
+                'powershell -NoProfile -Command '
+                f'"Set-Location -LiteralPath \'{safe_cwd}\'; {command}"'
+            )
+
+        # POSIX shell: `cd ...; <command>`
+        # Use `&&` so the command won't run if `cd` fails.
+        safe_cwd = str(cwd).replace('"', '\\"')
+        return f'cd "{safe_cwd}" && {command}'
+
+    def purge_bucket(self):
+        print(f"Purging bucket {BUCKET_NAME}...")
+        rclone_bin = self.tools_paths.get('rclone')
+        if rclone_bin:
+            # Avoid noisy 404/NoSuchBucket output by checking whether the bucket exists first.
+            if not self.bucket_exists():
+                return
+
+            # First attempt: no retries (we often hit missing-bucket situations).
+            result = subprocess.run(
+                [
+                    rclone_bin,
+                    "--config", self.rclone_config_path,
+                    "--retries", "0",
+                    "--low-level-retries", "0",
+                    "purge", f"{RCLONE_CONFIG_NAME}:{BUCKET_NAME}",
+                ],
+                env=self.env,
+                capture_output=True,
+                text=True,
+            )
+
+            if result.returncode == 0:
+                return
+
+            combined = f"{result.stdout}\n{result.stderr}".lower()
+            # Accepted missing-bucket outcomes
+            if "nosuchbucket" in combined or "directory not found" in combined:
+                return
+
+            # Retry once for non-missing-bucket errors.
+            retry = subprocess.run(
+                [
+                    rclone_bin,
+                    "--config", self.rclone_config_path,
+                    "--retries", "1",
+                    "--low-level-retries", "1",
+                    "purge", f"{RCLONE_CONFIG_NAME}:{BUCKET_NAME}",
+                ],
+                env=self.env,
+                capture_output=True,
+                text=True,
+            )
+
+            if retry.returncode != 0:
+                print("Warning: Failed to purge bucket. Details:")
+                if retry.stdout:
+                    print(retry.stdout.strip())
+                if retry.stderr:
+                    print(retry.stderr.strip())
+
+    def bucket_exists(self):
+        """Return True if the bucket exists, False otherwise.
+
+        This avoids printing expected 404/NoSuchBucket errors when purging a bucket that doesn't exist.
+        """
+        rclone_bin = self.tools_paths.get('rclone')
+        if not rclone_bin:
+            return False
+
+        # List buckets on the remote; for S3 backends, the remote root corresponds to bucket listing.
+        # Use --dirs-only to keep output clean and stable.
+        result = subprocess.run(
+            [rclone_bin, "--config", self.rclone_config_path, "lsf", f"{RCLONE_CONFIG_NAME}:", "--dirs-only"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            # If listing fails, be conservative and allow purge to run (caller handles retry/reporting).
+            return True
+
+        bucket_marker = f"{BUCKET_NAME}/"
+        return bucket_marker in (result.stdout or "").splitlines()
+
+    def build_purge_cmd(self):
+        """Build a shell command string that purges the bucket.
+
+        Implemented via this script to:
+        - Avoid noisy 404/NoSuchBucket output (we check existence first)
+        - Avoid automatic retries for missing-bucket scenarios
+        - Retry only once for other errors
+        """
+        python_exe = sys.executable
+        script_path = str(Path(__file__).absolute())
+        return f'"{python_exe}" "{script_path}" --purge-bucket'
+
+    def generate_test_data(self):
+        # Migration/compatibility: older versions generated the data under `snowplow/testData2`
+        # because the generator was executed with `cwd` set to the JAR directory.
+        legacy_dir = SNOWPLOW_DIR / "testData2"
+        if (
+            (not TEST_DATA_DIR.exists() or not any(TEST_DATA_DIR.iterdir()))
+            and legacy_dir.exists()
+            and any(legacy_dir.iterdir())
+        ):
+            try:
+                print(f"Found existing test data in {legacy_dir}. Moving it to {TEST_DATA_DIR}...")
+                if TEST_DATA_DIR.exists():
+                    shutil.rmtree(TEST_DATA_DIR)
+                shutil.move(str(legacy_dir), str(TEST_DATA_DIR))
+            except Exception as e:
+                print(f"Warning: Failed to move legacy test data from {legacy_dir} to {TEST_DATA_DIR}: {e}")
+
+        if TEST_DATA_DIR.exists() and any(TEST_DATA_DIR.iterdir()):
+            return
+        
+        while True:
+            print("\nGenerating test data. This might take a while, even 10s of minutes depending on your system...")
+            java_path = self.tools_paths.get("java")
+            jar_path = self.tools_paths.get("snowplowJava")
+            
+            if not java_path or not jar_path:
+                print(f"\nError: Cannot generate test data. snowplowJava or JRE missing.")
+                if not java_path:
+                    print(" - JRE (java) is not found in tools/jre.")
+                if not jar_path:
+                    print(f" - snowplowJava JAR is not found in {SNOWPLOW_DIR.absolute()}.")
+                
+                action = questionary.select(
+                    "What would you like to do?",
+                    choices=[
+                        "Open the snowplow folder to place the JAR",
+                        "I have placed it, check again",
+                        "Skip generating test data (benchmark will likely fail)"
+                    ]
+                ).ask()
+
+                if action == "Open the snowplow folder to place the JAR":
+                    self.open_folder(SNOWPLOW_DIR)
+                    continue
+                elif action == "I have placed it, check again":
+                    self.setup_tools()
+                    self.check_snowplow_tools()
+                    continue
+                else:
+                    return
+
+            cmd = [java_path, "-jar", jar_path, "--genTestSet", "2"]
+            try:
+                # Generate into the bundle root so future runs reliably detect existing data.
+                # (The SnowPlow generator uses relative paths for output.)
+                subprocess.run(cmd, check=True, cwd=str(BASE_DIR))
+                break
+            except subprocess.CalledProcessError as e:
+                print(f"Error generating test data: {e}")
+                if not questionary.confirm("Would you like to try again?").ask():
+                    break
+
+    def run(self):
+        if not self.load_config():
+            self.prompt_config()
+        
+        self.setup_tools()
+        
+        if not self.check_snowplow_tools():
+            # We can still proceed if the user wants to benchmark rclone/s5cmd
+            pass
+
+        self.configure_tools()
+        self.generate_test_data()
+
+        # Selection of tools
+        available_tools = ["rclone", "s5cmd"]
+        if "snowplowGo" in self.tools_paths: available_tools.append("snowplowGo")
+        if "snowplowRust" in self.tools_paths: available_tools.append("snowplowRust")
+        if "snowplowJava" in self.tools_paths: available_tools.append("snowplowJava")
+
+        selected_tools = questionary.checkbox(
+            "Select tools to benchmark:",
+            choices=available_tools,
+            validate=lambda x: True if len(x) > 0 else "You must select at least one tool"
+        ).ask()
+
+        # Selection of tests
+        tests = {
+            "s3_singleMedium": str(TEST_DATA_DIR / "medium" / "RandomSizeFile-10.bin"),
+            "s3_testdata2": str(TEST_DATA_DIR),
+            "s3_bigfile1": str(TEST_DATA_DIR / "BigFile-1.bin"),
+            "s3_small": str(TEST_DATA_DIR / "small"),
+            "s3_tiny": str(TEST_DATA_DIR / "tiny")
+        }
+        
+        selected_tests = questionary.checkbox(
+            "Select tests to run:",
+            choices=list(tests.keys()),
+            validate=lambda x: True if len(x) > 0 else "You must select at least one test"
+        ).ask()
+
+        warmup = int(questionary.text("Warmup runs:", default="3").ask())
+        runs = int(questionary.text("Benchmark runs:", default="10").ask())
+
+        # Logical folder structure for reports
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_reports_dir = REPORTS_DIR / timestamp
+        run_reports_dir.mkdir(parents=True, exist_ok=True)
+
+        all_successful = True
+        for test_name in selected_tests:
+            source_path = tests[test_name]
+            self.purge_bucket()
+            if not self.run_benchmark(test_name, source_path, selected_tools, warmup, runs, run_reports_dir):
+                all_successful = False
+
+        if all_successful:
+            print(f"\nBenchmarks completed. Reports are available in {run_reports_dir.absolute()}")
+        else:
+            print(f"\nBenchmarks finished with errors. Some reports might be missing in {run_reports_dir.absolute()}")
+
+    def run_benchmark(self, test_name, source, tools, warmup, runs, report_dir):
+        print(f"\n--- Running Benchmark: {test_name} ---")
+        
+        commands = []
+        # Commands should be strings for hyperfine
+        for tool in tools:
+            if tool == "snowplowGo":
+                raw = f'"{self.tools_paths[tool]}" -u -b {BUCKET_NAME} "{source}"'
+                commands.append(self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent))
+            elif tool == "snowplowRust":
+                raw = f'"{self.tools_paths[tool]}" -b {BUCKET_NAME} "{source}"'
+                commands.append(self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent))
+            elif tool == "snowplowJava":
+                java_path = self.tools_paths.get("java")
+                jar_path = self.tools_paths.get(tool)
+                if java_path and jar_path:
+                    raw = f'"{java_path}" -jar "{jar_path}" -b {BUCKET_NAME} "{source}"'
+                    commands.append(self.wrap_command_with_cwd(raw, Path(jar_path).parent))
+                else:
+                    print(f"Warning: Cannot run {tool} benchmark. java or JAR missing.")
+            elif tool == "s5cmd":
+                # For s5cmd, ensure bucket exists first - now part of benchmark for fairness
+                # as requested: "Creating the bucket should be part of the benchmark"
+                s5_bin = self.tools_paths['s5cmd']
+                rclone_bin = self.tools_paths['rclone']
+                # Using ';' for cross-platform compatibility
+                cmd = f'"{rclone_bin}" --config "{self.rclone_config_path}" mkdir {RCLONE_CONFIG_NAME}:{BUCKET_NAME} ; "{s5_bin}" cp "{source}" s3://{BUCKET_NAME}'
+                commands.append(cmd)
+            elif tool == "rclone":
+                commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{BUCKET_NAME}')
+
+        # Hyperfine command
+        report_md = report_dir / f"{test_name}.md"
+        report_json = report_dir / f"{test_name}.json"
+        
+        # Prepare command: ensure bucket is gone before each run
+        # Cleanup command: ensure bucket is gone after each run
+        # Important: purge must be idempotent (bucket might not exist yet).
+        purge_cmd = self.build_purge_cmd()
+
+        hyperfine_cmd = [
+            self.tools_paths['hyperfine'],
+            "--warmup", str(warmup),
+            "--runs", str(runs),
+            "--prepare", purge_cmd,
+            "--cleanup", purge_cmd,
+            "--export-markdown", str(report_md),
+            "--export-json", str(report_json),
+        ] + commands
+
+        try:
+            result = subprocess.run(hyperfine_cmd, env=self.env)
+            return result.returncode == 0
+        except Exception as e:
+            print(f"Error running hyperfine: {e}")
+            return False
+
+if __name__ == "__main__":
+    # Internal helper mode used by hyperfine --prepare/--cleanup.
+    # Keeps bucket cleanup logic in Python so we can suppress expected 404s and control retries.
+    if len(sys.argv) > 1 and sys.argv[1] == "--purge-bucket":
+        app = BenchmarkingApp()
+        if not app.load_config():
+            print(f"Error: Missing {CONFIG_FILE}. Run the benchmark once to configure S3 access first.")
+            sys.exit(1)
+        app.setup_tools()
+        app.configure_tools()
+        app.purge_bucket()
+        sys.exit(0)
+
+    app = BenchmarkingApp()
+    app.run()

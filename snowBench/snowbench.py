@@ -418,42 +418,28 @@ class BenchmarkingApp:
         if TEST_DATA_DIR.exists() and any(TEST_DATA_DIR.iterdir()):
             return
         
+        # New approach: use TestHelper.java directly (single-file source execution) to create testData2
         while True:
-            print("\nGenerating test data. This might take a while, even 10s of minutes depending on your system...")
-            java_path = self.tools_paths.get("java")
-            jar_path = self.tools_paths.get("snowplowJava")
-            
-            if not java_path or not jar_path:
-                print(f"\nError: Cannot generate test data. snowplowJava or JRE missing.")
-                if not java_path:
-                    print(" - JRE (java) is not found in tools/jre.")
-                if not jar_path:
-                    print(f" - snowplowJava JAR is not found in {SNOWPLOW_DIR.absolute()}.")
-                
-                action = questionary.select(
-                    "What would you like to do?",
-                    choices=[
-                        "Open the snowplow folder to place the JAR",
-                        "I have placed it, check again",
-                        "Skip generating test data (benchmark will likely fail)"
-                    ]
-                ).ask()
+            print("\nGenerating test data with TestHelper.java. This might take a while, even 10s of minutes depending on your system...")
+            java_path = Path(self.tools_paths.get("java", ""))
+            if not java_path or not java_path.exists():
+                print("Error: JDK not available. Cannot find 'java'.")
+                return
 
-                if action == "Open the snowplow folder to place the JAR":
-                    self.open_folder(SNOWPLOW_DIR)
-                    continue
-                elif action == "I have placed it, check again":
-                    self.setup_tools()
-                    self.check_snowplow_tools()
-                    continue
-                else:
-                    return
+            # Locate TestHelper.java under the package folder
+            candidates = [
+                BASE_DIR / "snowbench" / "TestHelper.java",
+                BASE_DIR / "TestHelper.java",
+            ]
+            test_helper_java = next((p for p in candidates if p.exists()), None)
+            if not test_helper_java:
+                print("Error: TestHelper.java not found. Cannot generate test data.")
+                return
 
-            cmd = [java_path, "-jar", jar_path, "--genTestSet", "2"]
             try:
-                # Generate into the bundle root so future runs reliably detect existing data.
-                # (The SnowPlow generator uses relative paths for output.)
-                subprocess.run(cmd, check=True, cwd=str(BASE_DIR))
+                # Run Java single-file source execution: java TestHelper.java 2
+                run_cmd = [str(java_path), str(test_helper_java), "2"]
+                subprocess.run(run_cmd, check=True, cwd=str(BASE_DIR))
                 break
             except subprocess.CalledProcessError as e:
                 print(f"Error generating test data: {e}")
@@ -541,13 +527,11 @@ class BenchmarkingApp:
                 else:
                     print(f"Warning: Cannot run {tool} benchmark. java or JAR missing.")
             elif tool == "s5cmd":
-                # For s5cmd, ensure bucket exists first - now part of benchmark for fairness
-                # as requested: "Creating the bucket should be part of the benchmark"
+                # Use s5cmd itself to create the bucket as part of the benchmark timing
                 s5_bin = self.tools_paths['s5cmd']
-                rclone_bin = self.tools_paths['rclone']
-                # Using ';' for cross-platform compatibility
-                cmd = f'"{rclone_bin}" --config "{self.rclone_config_path}" mkdir {RCLONE_CONFIG_NAME}:{BUCKET_NAME} ; "{s5_bin}" cp "{source}" s3://{BUCKET_NAME}'
-                commands.append(cmd)
+                # Using ';' for cross-platform compatibility (sh/PowerShell)
+                raw = f'"{s5_bin}" mb s3://{BUCKET_NAME} ; "{s5_bin}" cp "{source}" s3://{BUCKET_NAME}'
+                commands.append(raw)
             elif tool == "rclone":
                 commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{BUCKET_NAME}')
 

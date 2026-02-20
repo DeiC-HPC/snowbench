@@ -1,5 +1,15 @@
-from snowBench.snowBench import BenchmarkingApp
+"""snowbench entrypoint
 
-if __name__ == "__main__":
+Runs the benchmarking app.
+"""
+
+from .snowbench import BenchmarkingApp
+
+
+def main():
     app = BenchmarkingApp()
     app.run()
+
+
+if __name__ == "__main__":
+    main()

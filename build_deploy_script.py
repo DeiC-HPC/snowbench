@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 ROOT_DIR = Path(__file__).parent
-PACKAGE_DIR = ROOT_DIR / "snowBench"
+PACKAGE_DIR = ROOT_DIR / "snowbench"
 OUT_FILE = ROOT_DIR / "deploy_script.py"
 
 
@@ -22,7 +22,7 @@ from pathlib import Path
 
 
 # Self-extracting, single-file deploy script.
-# Contains an embedded ZIP payload with the `snowBench` package (incl. vendored deps).
+# Contains an embedded ZIP payload with the `snowbench` package (incl. vendored deps).
 
 
 PAYLOAD_B64 = r'''\
@@ -30,7 +30,7 @@ __PAYLOAD_B64__
 '''
 
 
-README_MD = r'''# SnowBench (Snowflow-Benchmark)
+README_MD = r'''# Snowbench (Snowflow-Benchmark)
 
 This folder is a **self-contained benchmarking bundle** for comparing S3 upload performance across:
 
@@ -40,7 +40,7 @@ This folder is a **self-contained benchmarking bundle** for comparing S3 upload 
 - `snowplowRust` (your binary)
 - `snowplowJava` (your JAR)
 
-The benchmark runner is the Python script: `snowBench/snowBench.py`.
+The benchmark runner is the Python script: `snowbench/snowbench.py`.
 
 For convenience, this bundle also contains a **root-level launcher**: `run_snowbench.py`.
 
@@ -50,11 +50,11 @@ For convenience, this bundle also contains a **root-level launcher**: `run_snowb
 
 - Linux/macOS:
   ```
-  cd snowBench_deploy
+  cd snowbench_deploy
   ```
 - Windows (PowerShell):
   ```
-  cd .\\snowBench_deploy
+  cd .\\snowbench_deploy
   ```
 
 2) **Place SnowPlow tools** into `snowplow/`
@@ -80,11 +80,11 @@ Alternative (directly run the benchmark script):
 
 - Linux/macOS:
   ```
-  python3 snowBench/snowBench.py
+  python3 snowbench/snowbench.py
   ```
 - Windows:
   ```
-  python snowBench\\snowBench.py
+  python snowbench\\snowbench.py
   ```
 
 Then follow the prompts:
@@ -105,11 +105,11 @@ You can also run it from **any working directory** by calling the launcher via a
 
 - Linux/macOS:
   ```
-  python3 /path/to/snowBench_deploy/run_snowbench.py
+  python3 /path/to/snowbench_deploy/run_snowbench.py
   ```
 - Windows (PowerShell):
   ```
-  python C:\\path\\to\\snowBench_deploy\\run_snowbench.py
+  python C:\\path\\to\\snowbench_deploy\\run_snowbench.py
   ```
 
 Notes:
@@ -119,7 +119,7 @@ Notes:
 
 ## What the script is doing (high level)
 
-On each run, `snowBench/snowBench.py` will:
+On each run, `snowbench/snowbench.py` will:
 
 1. **Create/ensure local folders** exist:
    - `tools/` (downloaded helper tools)
@@ -189,10 +189,10 @@ def extract_to(target_dir: Path, force: bool) -> None:
 
     # Write a usage README into the root of the deployed folder.
     # Note: This code is executed at deploy-time (not inside deploy_script.py), so use a real newline.
-    (target_dir / "README.md").write_text(README_MD + "\n", encoding="utf-8")
+    (target_dir / "README.md").write_text(README_MD + "", encoding="utf-8")
 
     # Write a root-level launcher so the bundle can be started from any current directory
-    # without having to refer to `snowBench/snowBench.py` explicitly.
+    # without having to refer to `snowbench/snowbench.py` explicitly.
     launcher = r'''#!/usr/bin/env python3
 import os
 import runpy
@@ -204,9 +204,9 @@ def main() -> int:
     root = Path(__file__).resolve().parent
     sys.path.insert(0, str(root))
     os.chdir(root)
-    # Forward all args to the SnowBench app.
-    sys.argv = ["snowBench"] + sys.argv[1:]
-    runpy.run_module("snowBench", run_name="__main__")
+    # Forward all args to the Snowbench app.
+    sys.argv = ["snowbench"] + sys.argv[1:]
+    runpy.run_module("snowbench", run_name="__main__")
     return 0
 
 
@@ -228,8 +228,8 @@ def run_benchmark(extracted_root: Path, argv: list[str]) -> None:
     extracted_root = Path(extracted_root).absolute()
     sys.path.insert(0, str(extracted_root))
     os.chdir(extracted_root)
-    sys.argv = ["snowBench"] + argv
-    runpy.run_module("snowBench", run_name="__main__")
+    sys.argv = ["snowbench"] + argv
+    runpy.run_module("snowbench", run_name="__main__")
 
 
 def main() -> int:
@@ -238,8 +238,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--target",
-        default="snowBench_deploy",
-        help="Directory to extract into (default: ./snowBench_deploy)",
+        default="snowbench_deploy",
+        help="Directory to extract into (default: ./snowbench_deploy)",
     )
     parser.add_argument(
         "--force",

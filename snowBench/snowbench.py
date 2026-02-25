@@ -329,6 +329,38 @@ class BenchmarkingApp:
             return f"{int(n)} {units[i]}"
         return f"{n:.1f} {units[i]}"
 
+    def get_local_path_stats(self, path_str: str):
+        """Return (total_bytes, file_count) for a local file or directory.
+
+        - If path is a file: counts as 1 file, size = file size.
+        - If path is a directory: walks it and sums file sizes and counts.
+        - On error: returns (None, None).
+        """
+        try:
+            p = Path(path_str)
+            if not p.exists():
+                return (None, None)
+            if p.is_file():
+                try:
+                    return (p.stat().st_size, 1)
+                except Exception:
+                    return (None, None)
+            # Directory walk
+            total_bytes = 0
+            file_count = 0
+            for root, _dirs, files in os.walk(p):
+                for fname in files:
+                    fp = Path(root) / fname
+                    try:
+                        total_bytes += fp.stat().st_size
+                        file_count += 1
+                    except Exception:
+                        # Skip unreadable entries but continue
+                        pass
+            return (total_bytes, file_count)
+        except Exception:
+            return (None, None)
+
     def get_bucket_size(self, bucket: str):
         """Return (bytes, objects) for the given bucket using rclone size --json.
 
@@ -634,11 +666,36 @@ class BenchmarkingApp:
                 "s3_small": str(TEST_DATA_DIR / "small"),
                 "s3_tiny": str(TEST_DATA_DIR / "tiny")
             }
-            selected_tests = questionary.checkbox(
+            # Build checkbox choices with file counts and sizes in the title
+            upload_choices = []
+            for key, path_str in tests.items():
+                total_bytes, file_count = self.get_local_path_stats(path_str)
+                if total_bytes is None or file_count is None:
+                    title = f"{key} — stats unavailable"
+                else:
+                    size_hr = self.human_readable_size(total_bytes)
+                    # Use singular/plural appropriately
+                    file_word = "file" if file_count == 1 else "files"
+                    title = f"{key} — {file_count} {file_word}, {size_hr}"
+                try:
+                    # Prefer rich Choice objects when available
+                    choice = questionary.Choice(title=title, value=key)
+                except Exception:
+                    # Fallback to plain string
+                    choice = title
+                upload_choices.append(choice)
+
+            answer = questionary.checkbox(
                 "Select tests to run:",
-                choices=list(tests.keys()),
+                choices=upload_choices,
                 validate=lambda x: True if len(x) > 0 else "You must select at least one test"
             ).ask()
+            # If rich Choice was used, answer is a list of raw keys. If fallback to strings, parse before ' — '.
+            selected_tests = []
+            for item in (answer or []):
+                if isinstance(item, str) and " — " in item and item not in tests:
+                    item = item.split(" — ", 1)[0]
+                selected_tests.append(item)
         else:
             # For download mode, we benchmark downloading the whole bucket into the chosen directory
             tests = {

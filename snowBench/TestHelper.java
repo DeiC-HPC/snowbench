@@ -16,7 +16,7 @@ public class TestHelper {
 
     private static void createTestFile(int sizeInMegaBytes, String path) {
         byte[] buffer = new byte[1024 * 1024]; // 1 MB buffer
-        Random random = new Random();
+        Random random = new Random(1);
 
         try (FileOutputStream out = new FileOutputStream(path, false)) {
             for (int i = 0; i < sizeInMegaBytes; i++) {

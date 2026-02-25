@@ -21,6 +21,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_FILE = BASE_DIR / "bench_config.json"
 TOOLS_DIR = BASE_DIR / "tools"
 TEST_DATA_DIR = BASE_DIR / "testData2"
+TEST_DATA_DIR_X3 = BASE_DIR / "testData2_x3"
 REPORTS_DIR = BASE_DIR / "reports"
 SNOWPLOW_DIR = BASE_DIR / "snowplow"
 BUCKET_NAME = "bench-bucket"
@@ -486,37 +487,54 @@ class BenchmarkingApp:
                 shutil.move(str(legacy_dir), str(TEST_DATA_DIR))
             except Exception as e:
                 print(f"Warning: Failed to move legacy test data from {legacy_dir} to {TEST_DATA_DIR}: {e}")
-
-        if TEST_DATA_DIR.exists() and any(TEST_DATA_DIR.iterdir()):
-            return
         
-        # New approach: use TestHelper.java directly (single-file source execution) to create testData2
-        while True:
-            print("\nGenerating test data with TestHelper.java. This might take a while, even 10s of minutes depending on your system...")
-            java_path = Path(self.tools_paths.get("java", ""))
-            if not java_path or not java_path.exists():
-                print("Error: JDK not available. Cannot find 'java'.")
-                return
+        # Ensure base testData2 exists; generate if missing
+        if not (TEST_DATA_DIR.exists() and any(TEST_DATA_DIR.iterdir())):
+            # New approach: use TestHelper.java directly (single-file source execution) to create testData2
+            while True:
+                print("\nGenerating test data with TestHelper.java. This might take a while, even 10s of minutes depending on your system...")
+                java_path = Path(self.tools_paths.get("java", ""))
+                if not java_path or not java_path.exists():
+                    print("Error: JDK not available. Cannot find 'java'.")
+                    return
 
-            # Locate TestHelper.java under the package folder
-            candidates = [
-                BASE_DIR / "snowbench" / "TestHelper.java",
-                BASE_DIR / "TestHelper.java",
-            ]
-            test_helper_java = next((p for p in candidates if p.exists()), None)
-            if not test_helper_java:
-                print("Error: TestHelper.java not found. Cannot generate test data.")
-                return
+                # Locate TestHelper.java under the package folder
+                candidates = [
+                    BASE_DIR / "snowbench" / "TestHelper.java",
+                    BASE_DIR / "TestHelper.java",
+                ]
+                test_helper_java = next((p for p in candidates if p.exists()), None)
+                if not test_helper_java:
+                    print("Error: TestHelper.java not found. Cannot generate test data.")
+                    return
 
-            try:
-                # Run Java single-file source execution: java TestHelper.java 2
-                run_cmd = [str(java_path), str(test_helper_java), "2"]
-                subprocess.run(run_cmd, check=True, cwd=str(BASE_DIR))
-                break
-            except subprocess.CalledProcessError as e:
-                print(f"Error generating test data: {e}")
-                if not questionary.confirm("Would you like to try again?").ask():
+                try:
+                    # Run Java single-file source execution: java TestHelper.java 2
+                    run_cmd = [str(java_path), str(test_helper_java), "2"]
+                    subprocess.run(run_cmd, check=True, cwd=str(BASE_DIR))
                     break
+                except subprocess.CalledProcessError as e:
+                    print(f"Error generating test data: {e}")
+                    if not questionary.confirm("Would you like to try again?").ask():
+                        break
+
+        # Ensure testData2_x3 with three copies exists
+        try:
+            TEST_DATA_DIR_X3.mkdir(exist_ok=True)
+            # Create subfolders testData2_1, testData2_2, testData2_3
+            for i in range(1, 4):
+                sub_name = f"testData2_{i}"
+                dest_dir = TEST_DATA_DIR_X3 / sub_name
+                if dest_dir.exists() and any(dest_dir.iterdir()):
+                    continue  # already populated
+                # If exists but empty, remove to allow copytree
+                if dest_dir.exists():
+                    shutil.rmtree(dest_dir)
+                # Copy contents of TEST_DATA_DIR into dest_dir
+                if TEST_DATA_DIR.exists() and any(TEST_DATA_DIR.iterdir()):
+                    shutil.copytree(TEST_DATA_DIR, dest_dir)
+        except Exception as e:
+            print(f"Warning: Failed to prepare testData2_x3 structure: {e}")
 
     def run(self):
         if not self.load_config():

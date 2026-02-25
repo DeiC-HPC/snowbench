@@ -51,6 +51,9 @@ class BenchmarkingApp:
         self.config = {}
         self.os_type = platform.system()
         self.tools_paths = {}
+        self.operation_mode = "upload"  # 'upload' or 'download'
+        self.selected_download_bucket = None
+        self.download_base_dir = BASE_DIR / "downloads"
         
         # Ensure directories exist
         TOOLS_DIR.mkdir(exist_ok=True)
@@ -286,6 +289,75 @@ class BenchmarkingApp:
         self.env['AWS_ACCESS_KEY_ID'] = self.config['s3_access_key']
         self.env['AWS_SECRET_ACCESS_KEY'] = self.config['s3_secret_key']
 
+    def list_buckets(self):
+        """Return a list of bucket names available on the configured S3 endpoint.
+
+        Uses rclone to list top-level buckets for the configured remote.
+        """
+        rclone_bin = self.tools_paths.get('rclone')
+        if not rclone_bin:
+            return []
+
+        result = subprocess.run(
+            [rclone_bin, "--config", self.rclone_config_path, "lsf", f"{RCLONE_CONFIG_NAME}:", "--dirs-only"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            return []
+        buckets = []
+        for line in (result.stdout or "").splitlines():
+            name = line.rstrip("/").strip()
+            if name:
+                buckets.append(name)
+        return buckets
+
+    def human_readable_size(self, num_bytes: int) -> str:
+        """Convert a byte count into a human-readable string (e.g., 12.3 GB)."""
+        try:
+            n = float(num_bytes)
+        except Exception:
+            return "unknown"
+        units = ["B", "KB", "MB", "GB", "TB", "PB"]
+        i = 0
+        while n >= 1024 and i < len(units) - 1:
+            n /= 1024.0
+            i += 1
+        if i == 0:
+            return f"{int(n)} {units[i]}"
+        return f"{n:.1f} {units[i]}"
+
+    def get_bucket_size(self, bucket: str):
+        """Return (bytes, objects) for the given bucket using rclone size --json.
+
+        On failure, return (None, None).
+        """
+        rclone_bin = self.tools_paths.get('rclone')
+        if not rclone_bin:
+            return (None, None)
+        try:
+            result = subprocess.run(
+                [
+                    rclone_bin,
+                    "--config", self.rclone_config_path,
+                    "size", f"{RCLONE_CONFIG_NAME}:{bucket}",
+                    "--json",
+                ],
+                env=self.env,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                return (None, None)
+            data = json.loads(result.stdout or "{}")
+            # rclone returns keys: {"count": <int>, "bytes": <int>}
+            bytes_val = data.get("bytes")
+            count_val = data.get("count")
+            return (bytes_val, count_val)
+        except Exception:
+            return (None, None)
+
     def wrap_command_with_cwd(self, command: str, cwd: Path) -> str:
         """Wrap a command string so it runs with a specific working directory.
 
@@ -459,11 +531,74 @@ class BenchmarkingApp:
         self.configure_tools()
         self.generate_test_data()
 
+        # Choose operation mode first
+        self.operation_mode = questionary.select(
+            "What do you want to benchmark?",
+            choices=["Upload", "Download"],
+            default="Upload",
+        ).ask().lower()
+
+        # If downloading, ask user to choose a bucket and target directory
+        download_target_dir = None
+        if self.operation_mode == "download":
+            # Inform the user that bucket discovery can take a moment
+            print("\nFetching buckets (this may take a few seconds)...")
+            buckets = self.list_buckets()
+            print("Bucket fetching complete.\n")
+            if not buckets:
+                print("No buckets detected or unable to list buckets via rclone. Please ensure credentials are correct.")
+                return
+            # Build choices with size info per bucket
+            choices = []
+            for b in buckets:
+                bytes_val, count_val = self.get_bucket_size(b)
+                if bytes_val is None:
+                    title = f"{b} — size: unknown"
+                else:
+                    size_str = self.human_readable_size(bytes_val)
+                    count_str = f", {count_val} objects" if isinstance(count_val, int) else ""
+                    title = f"{b} — {size_str}{count_str}"
+                # Use Choice to show title but keep raw bucket name as value
+                try:
+                    choice = questionary.Choice(title=title, value=b)  # type: ignore[attr-defined]
+                except Exception:
+                    # Fallback: plain string (value will equal title) — include raw bucket at start
+                    choice = title
+                choices.append(choice)
+
+            answer = questionary.select(
+                "Select the bucket to download:",
+                choices=choices,
+            ).ask()
+            # If Choice worked, answer is the raw bucket name; if fallback, parse from prefix before ' — '
+            if answer and isinstance(answer, str) and ' — ' in answer and answer not in buckets:
+                answer = answer.split(' — ', 1)[0]
+            self.selected_download_bucket = answer
+
+            # Default target directory: downloads/<bucket>
+            default_dir = str((self.download_base_dir / self.selected_download_bucket).absolute())
+            download_target_dir = questionary.text(
+                "Local directory to download into:", default=default_dir
+            ).ask()
+            # Ensure directory exists
+            try:
+                Path(download_target_dir).mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                print(f"Failed to create download directory '{download_target_dir}': {e}")
+                return
+
         # Selection of tools
-        available_tools = ["rclone", "s5cmd"]
-        if "snowplowGo" in self.tools_paths: available_tools.append("snowplowGo")
-        if "snowplowRust" in self.tools_paths: available_tools.append("snowplowRust")
-        if "snowplowJava" in self.tools_paths: available_tools.append("snowplowJava")
+        if self.operation_mode == "download":
+            # For download, only allow tools that support download
+            available_tools = ["rclone", "s5cmd"]
+            if "snowplowGo" in self.tools_paths:
+                available_tools.append("snowplowGo")
+            # Explicitly do NOT add snowplowRust or snowplowJava here
+        else:
+            available_tools = ["rclone", "s5cmd"]
+            if "snowplowGo" in self.tools_paths: available_tools.append("snowplowGo")
+            if "snowplowRust" in self.tools_paths: available_tools.append("snowplowRust")
+            if "snowplowJava" in self.tools_paths: available_tools.append("snowplowJava")
 
         selected_tools = questionary.checkbox(
             "Select tools to benchmark:",
@@ -471,20 +606,26 @@ class BenchmarkingApp:
             validate=lambda x: True if len(x) > 0 else "You must select at least one tool"
         ).ask()
 
-        # Selection of tests
-        tests = {
-            "s3_singleMedium": str(TEST_DATA_DIR / "medium" / "RandomSizeFile-10.bin"),
-            "s3_testdata2": str(TEST_DATA_DIR),
-            "s3_bigfile1": str(TEST_DATA_DIR / "BigFile-1.bin"),
-            "s3_small": str(TEST_DATA_DIR / "small"),
-            "s3_tiny": str(TEST_DATA_DIR / "tiny")
-        }
-        
-        selected_tests = questionary.checkbox(
-            "Select tests to run:",
-            choices=list(tests.keys()),
-            validate=lambda x: True if len(x) > 0 else "You must select at least one test"
-        ).ask()
+        # Selection of tests depends on operation mode
+        if self.operation_mode == "upload":
+            tests = {
+                "s3_singleMedium": str(TEST_DATA_DIR / "medium" / "RandomSizeFile-10.bin"),
+                "s3_testdata2": str(TEST_DATA_DIR),
+                "s3_bigfile1": str(TEST_DATA_DIR / "BigFile-1.bin"),
+                "s3_small": str(TEST_DATA_DIR / "small"),
+                "s3_tiny": str(TEST_DATA_DIR / "tiny")
+            }
+            selected_tests = questionary.checkbox(
+                "Select tests to run:",
+                choices=list(tests.keys()),
+                validate=lambda x: True if len(x) > 0 else "You must select at least one test"
+            ).ask()
+        else:
+            # For download mode, we benchmark downloading the whole bucket into the chosen directory
+            tests = {
+                f"download_{self.selected_download_bucket}": download_target_dir
+            }
+            selected_tests = list(tests.keys())
 
         warmup = int(questionary.text("Warmup runs:", default="3").ask())
         runs = int(questionary.text("Benchmark runs:", default="10").ask())
@@ -497,8 +638,19 @@ class BenchmarkingApp:
         all_successful = True
         for test_name in selected_tests:
             source_path = tests[test_name]
-            self.purge_bucket()
-            if not self.run_benchmark(test_name, source_path, selected_tools, warmup, runs, run_reports_dir):
+            # Only purge the upload bucket when benchmarking uploads
+            if self.operation_mode == "upload":
+                self.purge_bucket()
+            if not self.run_benchmark(
+                test_name,
+                source_path,
+                selected_tools,
+                warmup,
+                runs,
+                run_reports_dir,
+                self.operation_mode,
+                bucket=self.selected_download_bucket if self.operation_mode == "download" else BUCKET_NAME,
+            ):
                 all_successful = False
 
         if all_successful:
@@ -506,53 +658,76 @@ class BenchmarkingApp:
         else:
             print(f"\nBenchmarks finished with errors. Some reports might be missing in {run_reports_dir.absolute()}")
 
-    def run_benchmark(self, test_name, source, tools, warmup, runs, report_dir):
+    def run_benchmark(self, test_name, source, tools, warmup, runs, report_dir, mode, bucket=None):
         print(f"\n--- Running Benchmark: {test_name} ---")
         
         commands = []
         # Commands should be strings for hyperfine
         for tool in tools:
-            if tool == "snowplowGo":
-                raw = f'"{self.tools_paths[tool]}" -u -b {BUCKET_NAME} "{source}"'
-                commands.append(self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent))
-            elif tool == "snowplowRust":
-                raw = f'"{self.tools_paths[tool]}" -b {BUCKET_NAME} "{source}"'
-                commands.append(self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent))
-            elif tool == "snowplowJava":
-                java_path = self.tools_paths.get("java")
-                jar_path = self.tools_paths.get(tool)
-                if java_path and jar_path:
-                    raw = f'"{java_path}" -jar "{jar_path}" -b {BUCKET_NAME} "{source}"'
-                    commands.append(self.wrap_command_with_cwd(raw, Path(jar_path).parent))
-                else:
-                    print(f"Warning: Cannot run {tool} benchmark. java or JAR missing.")
-            elif tool == "s5cmd":
-                # Use s5cmd itself to create the bucket as part of the benchmark timing
-                s5_bin = self.tools_paths['s5cmd']
-                # Using ';' for cross-platform compatibility (sh/PowerShell)
-                raw = f'"{s5_bin}" mb s3://{BUCKET_NAME} ; "{s5_bin}" cp "{source}" s3://{BUCKET_NAME}'
-                commands.append(raw)
-            elif tool == "rclone":
-                commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{BUCKET_NAME}')
+            if mode == "upload":
+                if tool == "snowplowGo":
+                    raw = f'"{self.tools_paths[tool]}" -u -b {bucket} "{source}"'
+                    commands.append(self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent))
+                elif tool == "snowplowRust":
+                    raw = f'"{self.tools_paths[tool]}" -b {bucket} "{source}"'
+                    commands.append(self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent))
+                elif tool == "snowplowJava":
+                    java_path = self.tools_paths.get("java")
+                    jar_path = self.tools_paths.get(tool)
+                    if java_path and jar_path:
+                        raw = f'"{java_path}" -jar "{jar_path}" -b {bucket} "{source}"'
+                        commands.append(self.wrap_command_with_cwd(raw, Path(jar_path).parent))
+                    else:
+                        print(f"Warning: Cannot run {tool} benchmark. java or JAR missing.")
+                elif tool == "s5cmd":
+                    # Use s5cmd itself to create the bucket as part of the benchmark timing
+                    s5_bin = self.tools_paths['s5cmd']
+                    # Using ';' for cross-platform compatibility (sh/PowerShell)
+                    raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp "{source}" s3://{bucket}'
+                    commands.append(raw)
+                elif tool == "rclone":
+                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}')
+            else:  # download
+                if tool == "snowplowGo":
+                    # Only snowplowGo supports download mode per requirements
+                    raw = f'"{self.tools_paths[tool]}" -d -b {bucket} "{source}"'
+                    commands.append(self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent))
+                elif tool == "s5cmd":
+                    s5_bin = self.tools_paths['s5cmd']
+                    # Use cp with wildcard to copy all objects from the bucket into the local folder
+                    # Example: s5cmd cp s3://testdata2-x3/* testData2_x3
+                    raw = f'"{s5_bin}" cp s3://{bucket}/* "{source}"'
+                    commands.append(raw)
+                elif tool == "rclone":
+                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 40')
+                elif tool in ("snowplowRust", "snowplowJava"):
+                    print(f"Info: {tool} does not support download mode; skipping for download.")
 
         # Hyperfine command
         report_md = report_dir / f"{test_name}.md"
         report_json = report_dir / f"{test_name}.json"
         
-        # Prepare command: ensure bucket is gone before each run
-        # Cleanup command: ensure bucket is gone after each run
-        # Important: purge must be idempotent (bucket might not exist yet).
-        purge_cmd = self.build_purge_cmd()
+        # Configure prepare/cleanup per mode
+        if mode == "upload":
+            prepare_cmd = self.build_purge_cmd()
+            cleanup_cmd = prepare_cmd
+        else:
+            # For download: delete the destination folder before each run to ensure clean timings
+            prepare_cmd = self.build_prepare_download_dir_cmd(source)
+            cleanup_cmd = None
 
         hyperfine_cmd = [
             self.tools_paths['hyperfine'],
             "--warmup", str(warmup),
             "--runs", str(runs),
-            "--prepare", purge_cmd,
-            "--cleanup", purge_cmd,
             "--export-markdown", str(report_md),
             "--export-json", str(report_json),
-        ] + commands
+        ]
+        if prepare_cmd:
+            hyperfine_cmd.extend(["--prepare", prepare_cmd])
+        if cleanup_cmd:
+            hyperfine_cmd.extend(["--cleanup", cleanup_cmd])
+        hyperfine_cmd += commands
 
         try:
             result = subprocess.run(hyperfine_cmd, env=self.env)
@@ -561,18 +736,43 @@ class BenchmarkingApp:
             print(f"Error running hyperfine: {e}")
             return False
 
+    def build_prepare_download_dir_cmd(self, local_dir: str) -> str:
+        """Build a shell command that deletes and recreates the download directory.
+
+        Implemented via this script for cross-platform behavior and idempotency.
+        """
+        python_exe = sys.executable
+        script_path = str(Path(__file__).absolute())
+        # Quote path arguments
+        return f'"{python_exe}" "{script_path}" --prepare-download-dir "{local_dir}"'
+
 if __name__ == "__main__":
     # Internal helper mode used by hyperfine --prepare/--cleanup.
     # Keeps bucket cleanup logic in Python so we can suppress expected 404s and control retries.
-    if len(sys.argv) > 1 and sys.argv[1] == "--purge-bucket":
-        app = BenchmarkingApp()
-        if not app.load_config():
-            print(f"Error: Missing {CONFIG_FILE}. Run the benchmark once to configure S3 access first.")
-            sys.exit(1)
-        app.setup_tools()
-        app.configure_tools()
-        app.purge_bucket()
-        sys.exit(0)
+    if len(sys.argv) > 1:
+        if sys.argv[1] == "--purge-bucket":
+            app = BenchmarkingApp()
+            if not app.load_config():
+                print(f"Error: Missing {CONFIG_FILE}. Run the benchmark once to configure S3 access first.")
+                sys.exit(1)
+            app.setup_tools()
+            app.configure_tools()
+            app.purge_bucket()
+            sys.exit(0)
+        elif sys.argv[1] == "--prepare-download-dir":
+            # Delete and recreate the given directory
+            if len(sys.argv) < 3:
+                print("Error: --prepare-download-dir requires a path argument")
+                sys.exit(2)
+            target = Path(sys.argv[2])
+            try:
+                if target.exists():
+                    shutil.rmtree(target)
+                target.mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                print(f"Error preparing download directory '{target}': {e}")
+                sys.exit(3)
+            sys.exit(0)
 
     app = BenchmarkingApp()
     app.run()

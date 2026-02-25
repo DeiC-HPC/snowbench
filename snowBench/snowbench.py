@@ -666,17 +666,35 @@ class BenchmarkingApp:
                 "s3_small": str(TEST_DATA_DIR / "small"),
                 "s3_tiny": str(TEST_DATA_DIR / "tiny")
             }
+            # Known (static) stats for each upload testset to avoid recomputing every run
+            # Values are derived from prior measurements (du -sh / find) and used for display only.
+            precomputed_stats = {
+                # key: (file_count, human_size)
+                "s3_singleMedium": (1, "220 MB"),
+                "s3_testdata2": (2106, "67 GB"),
+                "s3_testdata2_x3": (6318, "200 GB"),
+                "s3_bigfile1": (1, "9.8 GB"),
+                "s3_small": (1000, "5.6 GB"),
+                "s3_tiny": (1000, "52 MB"),
+            }
+
             # Build checkbox choices with file counts and sizes in the title
             upload_choices = []
             for key, path_str in tests.items():
-                total_bytes, file_count = self.get_local_path_stats(path_str)
-                if total_bytes is None or file_count is None:
-                    title = f"{key} — stats unavailable"
-                else:
-                    size_hr = self.human_readable_size(total_bytes)
-                    # Use singular/plural appropriately
+                if key in precomputed_stats:
+                    file_count, size_hr = precomputed_stats[key]
                     file_word = "file" if file_count == 1 else "files"
                     title = f"{key} — {file_count} {file_word}, {size_hr}"
+                else:
+                    # Fallback: compute on the fly if not in precomputed list
+                    total_bytes, file_count = self.get_local_path_stats(path_str)
+                    if total_bytes is None or file_count is None:
+                        title = f"{key} — stats unavailable"
+                    else:
+                        size_hr = self.human_readable_size(total_bytes)
+                        # Use singular/plural appropriately
+                        file_word = "file" if file_count == 1 else "files"
+                        title = f"{key} — {file_count} {file_word}, {size_hr}"
                 try:
                     # Prefer rich Choice objects when available
                     choice = questionary.Choice(title=title, value=key)

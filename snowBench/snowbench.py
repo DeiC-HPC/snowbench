@@ -629,6 +629,7 @@ class BenchmarkingApp:
             tests = {
                 "s3_singleMedium": str(TEST_DATA_DIR / "medium" / "RandomSizeFile-10.bin"),
                 "s3_testdata2": str(TEST_DATA_DIR),
+                "s3_testdata2_x3": str(TEST_DATA_DIR_X3),
                 "s3_bigfile1": str(TEST_DATA_DIR / "BigFile-1.bin"),
                 "s3_small": str(TEST_DATA_DIR / "small"),
                 "s3_tiny": str(TEST_DATA_DIR / "tiny")

@@ -7,6 +7,7 @@ import zipfile
 import platform
 import datetime
 from pathlib import Path
+import hashlib
 
 # Add current directory to path for questionary (bundled)
 sys.path.insert(0, str(Path(__file__).parent))
@@ -24,7 +25,7 @@ TEST_DATA_DIR = BASE_DIR / "testData2"
 TEST_DATA_DIR_X3 = BASE_DIR / "testData2_x3"
 REPORTS_DIR = BASE_DIR / "reports"
 SNOWPLOW_DIR = BASE_DIR / "snowplow"
-BUCKET_NAME = "bench-bucket"
+BUCKET_NAME = "bench-bucket-new" #rclone does not purge perfectly, so if we upload a file named . or /, it fucks up. I might fix it for rclone.
 
 # Tool specific details
 RCLONE_CONFIG_NAME = "lumio"
@@ -55,6 +56,7 @@ class BenchmarkingApp:
         self.operation_mode = "upload"  # 'upload' or 'download'
         self.selected_download_bucket = None
         self.download_base_dir = BASE_DIR / "downloads"
+        self.correctness_tmp_base = BASE_DIR / "correctness_tmp"
         
         # Ensure directories exist
         TOOLS_DIR.mkdir(exist_ok=True)
@@ -584,7 +586,7 @@ class BenchmarkingApp:
         # Choose operation mode first
         self.operation_mode = questionary.select(
             "What do you want to benchmark?",
-            choices=["Upload", "Download"],
+            choices=["Upload", "Download", "Correctness"],
             default="Upload",
         ).ask().lower()
 
@@ -644,20 +646,32 @@ class BenchmarkingApp:
             if "snowplowGo" in self.tools_paths:
                 available_tools.append("snowplowGo")
             # Explicitly do NOT add snowplowRust or snowplowJava here
-        else:
+        elif self.operation_mode == "upload":
             available_tools = ["rclone", "s5cmd"]
             if "snowplowGo" in self.tools_paths: available_tools.append("snowplowGo")
             if "snowplowRust" in self.tools_paths: available_tools.append("snowplowRust")
             if "snowplowJava" in self.tools_paths: available_tools.append("snowplowJava")
+        else:
+            # correctness mode: require a single tool that supports both ways
+            available_tools = ["rclone", "s5cmd"]
+            if "snowplowGo" in self.tools_paths:
+                available_tools.append("snowplowGo")
 
-        selected_tools = questionary.checkbox(
-            "Select tools to benchmark:",
-            choices=available_tools,
-            validate=lambda x: True if len(x) > 0 else "You must select at least one tool"
-        ).ask()
+        if self.operation_mode == "correctness":
+            selected_tool = questionary.select(
+                "Select a tool for the correctness test:",
+                choices=available_tools,
+            ).ask()
+            selected_tools = [selected_tool] if selected_tool else []
+        else:
+            selected_tools = questionary.checkbox(
+                "Select tools to benchmark:",
+                choices=available_tools,
+                validate=lambda x: True if len(x) > 0 else "You must select at least one tool"
+            ).ask()
 
         # Selection of tests depends on operation mode
-        if self.operation_mode == "upload":
+        if self.operation_mode in ("upload", "correctness"):
             tests = {
                 "s3_singleMedium": str(TEST_DATA_DIR / "medium" / "RandomSizeFile-10.bin"),
                 "s3_testdata2": str(TEST_DATA_DIR),
@@ -703,17 +717,27 @@ class BenchmarkingApp:
                     choice = title
                 upload_choices.append(choice)
 
-            answer = questionary.checkbox(
-                "Select tests to run:",
-                choices=upload_choices,
-                validate=lambda x: True if len(x) > 0 else "You must select at least one test"
-            ).ask()
-            # If rich Choice was used, answer is a list of raw keys. If fallback to strings, parse before ' — '.
-            selected_tests = []
-            for item in (answer or []):
-                if isinstance(item, str) and " — " in item and item not in tests:
-                    item = item.split(" — ", 1)[0]
-                selected_tests.append(item)
+            if self.operation_mode == "correctness":
+                # Single dataset for correctness
+                answer = questionary.select(
+                    "Select a dataset to verify:",
+                    choices=upload_choices,
+                ).ask()
+                if answer and isinstance(answer, str) and " — " in answer and answer not in tests:
+                    answer = answer.split(" — ", 1)[0]
+                selected_tests = [answer] if answer else []
+            else:
+                answer = questionary.checkbox(
+                    "Select tests to run:",
+                    choices=upload_choices,
+                    validate=lambda x: True if len(x) > 0 else "You must select at least one test"
+                ).ask()
+                # If rich Choice was used, answer is a list of raw keys. If fallback to strings, parse before ' — '.
+                selected_tests = []
+                for item in (answer or []):
+                    if isinstance(item, str) and " — " in item and item not in tests:
+                        item = item.split(" — ", 1)[0]
+                    selected_tests.append(item)
         else:
             # For download mode, we benchmark downloading the whole bucket into the chosen directory
             tests = {
@@ -721,36 +745,114 @@ class BenchmarkingApp:
             }
             selected_tests = list(tests.keys())
 
-        warmup = int(questionary.text("Warmup runs:", default="3").ask())
-        runs = int(questionary.text("Benchmark runs:", default="10").ask())
+        if self.operation_mode != "correctness":
+            warmup = int(questionary.text("Warmup runs:", default="3").ask())
+            runs = int(questionary.text("Benchmark runs:", default="10").ask())
+        else:
+            warmup = runs = 0  # not used
 
         # Logical folder structure for reports
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         run_reports_dir = REPORTS_DIR / timestamp
         run_reports_dir.mkdir(parents=True, exist_ok=True)
 
-        all_successful = True
-        for test_name in selected_tests:
-            source_path = tests[test_name]
-            # Only purge the upload bucket when benchmarking uploads
-            if self.operation_mode == "upload":
-                self.purge_bucket()
-            if not self.run_benchmark(
-                test_name,
-                source_path,
-                selected_tools,
-                warmup,
-                runs,
-                run_reports_dir,
-                self.operation_mode,
-                bucket=self.selected_download_bucket if self.operation_mode == "download" else BUCKET_NAME,
-            ):
-                all_successful = False
+        if self.operation_mode == "correctness":
+            # Execute correctness check for the single selected dataset and tool
+            if not selected_tests:
+                print("No dataset selected for correctness test.")
+                return
+            dataset_key = selected_tests[0]
+            source_path = tests.get(dataset_key)
+            if not source_path:
+                print("Invalid dataset selection.")
+                return
+            tool = selected_tools[0] if selected_tools else None
+            if not tool:
+                print("No tool selected for correctness test.")
+                return
 
-        if all_successful:
-            print(f"\nBenchmarks completed. Reports are available in {run_reports_dir.absolute()}")
+            # Prepare bucket
+            self.purge_bucket()
+
+            # Upload
+            print(f"Uploading '{dataset_key}' with {tool} to bucket {BUCKET_NAME}...")
+            if not self.exec_single_upload(tool, source_path, BUCKET_NAME):
+                print("Upload failed; aborting correctness test.")
+                return
+
+            # Brief pause to ensure object store consistency before starting download
+            try:
+                print("Upload completed. Waiting 2 seconds before starting download to ensure consistency...")
+                import time
+                time.sleep(2)
+            except Exception:
+                pass
+
+            # Download into the standard downloads folder (same convention as Download mode)
+            download_dir = self.download_base_dir / BUCKET_NAME
+            try:
+                # Ensure a clean destination to avoid stale files affecting the comparison
+                if download_dir.exists():
+                    shutil.rmtree(download_dir)
+                download_dir.mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                print(f"Failed to prepare download dir '{download_dir}': {e}")
+                return
+
+            print(f"Downloading from bucket {BUCKET_NAME} with {tool} into '{download_dir}'...")
+            if not self.exec_single_download(tool, BUCKET_NAME, str(download_dir)):
+                print("Download failed; aborting correctness test.")
+                return
+
+            # Determine the source directory for comparison (if a file was given, its parent)
+            src_path = Path(source_path)
+            src_compare_dir = src_path if src_path.is_dir() else src_path.parent
+
+            # Print the exact directories being compared to aid debugging
+            try:
+                print(
+                    f"Comparing directories for correctness...\n"
+                    f"  Source:     {src_compare_dir.resolve()}\n"
+                    f"  Downloaded: {download_dir.resolve()}"
+                )
+            except Exception:
+                # Fallback to non-resolved paths if .resolve() fails
+                print(
+                    "Comparing directories for correctness...\n"
+                    f"  Source:     {src_compare_dir}\n"
+                    f"  Downloaded: {download_dir}"
+                )
+            ok, report = self.compare_directories(src_compare_dir, download_dir)
+            if ok:
+                print("Correctness OK: Downloaded content matches the source exactly (structure and file contents).")
+            else:
+                print("Correctness FAILED: Differences detected.")
+                print(report)
+            # Leave the downloaded folder for inspection; no cleanup here
+            return
         else:
-            print(f"\nBenchmarks finished with errors. Some reports might be missing in {run_reports_dir.absolute()}")
+            all_successful = True
+            for test_name in selected_tests:
+                source_path = tests[test_name]
+                # Only purge the upload bucket when benchmarking uploads
+                if self.operation_mode == "upload":
+                    self.purge_bucket()
+                if not self.run_benchmark(
+                    test_name,
+                    source_path,
+                    selected_tools,
+                    warmup,
+                    runs,
+                    run_reports_dir,
+                    self.operation_mode,
+                    bucket=self.selected_download_bucket if self.operation_mode == "download" else BUCKET_NAME,
+                ):
+                    all_successful = False
+
+            if all_successful:
+                print(f"\nBenchmarks completed. Reports are available in {run_reports_dir.absolute()}")
+            else:
+                print(f"\nBenchmarks finished with errors. Some reports might be missing in {run_reports_dir.absolute()}")
 
     def run_benchmark(self, test_name, source, tools, warmup, runs, report_dir, mode, bucket=None):
         print(f"\n--- Running Benchmark: {test_name} ---")
@@ -839,6 +941,154 @@ class BenchmarkingApp:
         script_path = str(Path(__file__).absolute())
         # Quote path arguments
         return f'"{python_exe}" "{script_path}" --prepare-download-dir "{local_dir}"'
+
+    # -------------------- Correctness helpers --------------------
+    def exec_single_upload(self, tool: str, source: str, bucket: str) -> bool:
+        try:
+            if tool == "snowplowGo":
+                raw = f'"{self.tools_paths[tool]}" -u -b {bucket} "{source}"'
+                cmd = self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent)
+                result = subprocess.run(cmd, env=self.env, shell=True)
+                return result.returncode == 0
+            elif tool == "snowplowRust":
+                raw = f'"{self.tools_paths[tool]}" -b {bucket} "{source}"'
+                cmd = self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent)
+                result = subprocess.run(cmd, env=self.env, shell=True)
+                return result.returncode == 0
+            elif tool == "snowplowJava":
+                java_path = self.tools_paths.get("java")
+                jar_path = self.tools_paths.get(tool)
+                if java_path and jar_path:
+                    raw = f'"{java_path}" -jar "{jar_path}" -b {bucket} "{source}"'
+                    cmd = self.wrap_command_with_cwd(raw, Path(jar_path).parent)
+                    result = subprocess.run(cmd, env=self.env, shell=True)
+                    return result.returncode == 0
+                return False
+            elif tool == "s5cmd":
+                s5_bin = self.tools_paths['s5cmd']
+                # Create bucket and upload
+                cmd = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp "{source}" s3://{bucket}'
+                result = subprocess.run(cmd, env=self.env, shell=True)
+                return result.returncode == 0
+            elif tool == "rclone":
+                cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}'
+                result = subprocess.run(cmd, env=self.env, shell=True)
+                return result.returncode == 0
+        except Exception as e:
+            print(f"Error during upload with {tool}: {e}")
+        return False
+
+    def exec_single_download(self, tool: str, bucket: str, dest_dir: str) -> bool:
+        try:
+            if tool == "snowplowGo":
+                raw = f'"{self.tools_paths[tool]}" -d -b {bucket} "{dest_dir}"'
+                cmd = self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent)
+                result = subprocess.run(cmd, env=self.env, shell=True)
+                return result.returncode == 0
+            elif tool == "s5cmd":
+                s5_bin = self.tools_paths['s5cmd']
+                cmd = f'"{s5_bin}" cp s3://{bucket}/* "{dest_dir}"'
+                result = subprocess.run(cmd, env=self.env, shell=True)
+                return result.returncode == 0
+            elif tool == "rclone":
+                cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 40'
+                result = subprocess.run(cmd, env=self.env, shell=True)
+                return result.returncode == 0
+            elif tool in ("snowplowRust", "snowplowJava"):
+                print(f"Info: {tool} does not support download mode.")
+                return False
+        except Exception as e:
+            print(f"Error during download with {tool}: {e}")
+        return False
+
+    def compare_directories(self, src_dir: Path, dst_dir: Path):
+        """Compare two folders recursively.
+
+        Returns (ok: bool, report: str). The comparison validates that:
+        - The set of relative file paths is identical
+        - For every file, size and SHA-256 hash match
+        - The set of directories is identical
+        """
+        src_dir = Path(src_dir)
+        dst_dir = Path(dst_dir)
+        def list_all(base: Path):
+            files = {}
+            dirs = set()
+            for root, dirnames, filenames in os.walk(base):
+                root_p = Path(root)
+                for d in dirnames:
+                    rel = (root_p / d).relative_to(base).as_posix()
+                    dirs.add(rel)
+                for f in filenames:
+                    fp = root_p / f
+                    rel = fp.relative_to(base).as_posix()
+                    try:
+                        size = fp.stat().st_size
+                    except Exception:
+                        size = None
+                    files[rel] = (fp, size)
+            return files, dirs
+
+        src_files, src_dirs = list_all(src_dir)
+        dst_files, dst_dirs = list_all(dst_dir)
+
+        report_lines = []
+        ok = True
+
+        # Directory set compare
+        only_src_dirs = sorted(src_dirs - dst_dirs)
+        only_dst_dirs = sorted(dst_dirs - src_dirs)
+        if only_src_dirs:
+            ok = False
+            report_lines.append("Directories only in source:")
+            report_lines.extend([f"  {d}" for d in only_src_dirs])
+        if only_dst_dirs:
+            ok = False
+            report_lines.append("Directories only in downloaded:")
+            report_lines.extend([f"  {d}" for d in only_dst_dirs])
+
+        # File set compare
+        src_set = set(src_files.keys())
+        dst_set = set(dst_files.keys())
+        only_src = sorted(src_set - dst_set)
+        only_dst = sorted(dst_set - src_set)
+        if only_src:
+            ok = False
+            report_lines.append("Files only in source:")
+            report_lines.extend([f"  {p}" for p in only_src])
+        if only_dst:
+            ok = False
+            report_lines.append("Files only in downloaded:")
+            report_lines.extend([f"  {p}" for p in only_dst])
+
+        # For common files, compare size and hash
+        common = sorted(src_set & dst_set)
+        for rel in common:
+            src_fp, src_size = src_files[rel]
+            dst_fp, dst_size = dst_files[rel]
+            if src_size != dst_size:
+                ok = False
+                report_lines.append(f"Size mismatch: {rel} (src={src_size}, dst={dst_size})")
+                continue
+            # Compute sha256
+            try:
+                src_hash = self._sha256_of_file(src_fp)
+                dst_hash = self._sha256_of_file(dst_fp)
+                if src_hash != dst_hash:
+                    ok = False
+                    report_lines.append(f"Hash mismatch: {rel}")
+            except Exception as e:
+                ok = False
+                report_lines.append(f"Error hashing {rel}: {e}")
+
+        return ok, "\n".join(report_lines) if report_lines else ""
+
+    def _sha256_of_file(self, path: Path) -> str:
+        h = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
 
 if __name__ == "__main__":
     # Internal helper mode used by hyperfine --prepare/--cleanup.

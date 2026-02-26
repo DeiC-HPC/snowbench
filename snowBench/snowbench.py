@@ -596,7 +596,6 @@ class BenchmarkingApp:
             # Inform the user that bucket discovery can take a moment
             print("\nFetching buckets (this may take a few seconds)...")
             buckets = self.list_buckets()
-            print("Bucket fetching complete.\n")
             if not buckets:
                 print("No buckets detected or unable to list buckets via rclone. Please ensure credentials are correct.")
                 return

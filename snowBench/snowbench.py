@@ -776,9 +776,23 @@ class BenchmarkingApp:
 
             # Upload
             print(f"Uploading '{dataset_key}' with {tool} to bucket {BUCKET_NAME}...")
+            # Time the upload step
+            try:
+                import time
+                _up_start = time.perf_counter()
+            except Exception:
+                _up_start = None
             if not self.exec_single_upload(tool, source_path, BUCKET_NAME):
                 print("Upload failed; aborting correctness test.")
                 return
+            # Print upload elapsed time
+            if _up_start is not None:
+                try:
+                    import time
+                    _up_elapsed = time.perf_counter() - _up_start
+                    print(f"Upload completed in {_up_elapsed:.3f} seconds.")
+                except Exception:
+                    pass
 
             # Brief pause to ensure object store consistency before starting download
             try:
@@ -800,29 +814,62 @@ class BenchmarkingApp:
                 return
 
             print(f"Downloading from bucket {BUCKET_NAME} with {tool} into '{download_dir}'...")
+            # Time the download step
+            try:
+                import time
+                _dl_start = time.perf_counter()
+            except Exception:
+                _dl_start = None
             if not self.exec_single_download(tool, BUCKET_NAME, str(download_dir)):
                 print("Download failed; aborting correctness test.")
                 return
+            # Print download elapsed time
+            if _dl_start is not None:
+                try:
+                    import time
+                    _dl_elapsed = time.perf_counter() - _dl_start
+                    print(f"Download completed in {_dl_elapsed:.3f} seconds.")
+                except Exception:
+                    pass
 
-            # Determine the source directory for comparison (if a file was given, its parent)
+            # Determine whether the selected dataset is a single file or a directory
             src_path = Path(source_path)
-            src_compare_dir = src_path if src_path.is_dir() else src_path.parent
 
-            # Print the exact directories being compared to aid debugging
-            try:
-                print(
-                    f"Comparing directories for correctness...\n"
-                    f"  Source:     {src_compare_dir.resolve()}\n"
-                    f"  Downloaded: {download_dir.resolve()}"
-                )
-            except Exception:
-                # Fallback to non-resolved paths if .resolve() fails
-                print(
-                    "Comparing directories for correctness...\n"
-                    f"  Source:     {src_compare_dir}\n"
-                    f"  Downloaded: {download_dir}"
-                )
-            ok, report = self.compare_directories(src_compare_dir, download_dir)
+            if src_path.is_file():
+                # Compare a single file: expect it to be downloaded at the bucket root with the same name
+                dst_file = download_dir / src_path.name
+                # Print the exact files being compared to aid debugging
+                try:
+                    print(
+                        f"Comparing single file for correctness...\n"
+                        f"  Source:     {src_path.resolve()}\n"
+                        f"  Downloaded: {dst_file.resolve()}"
+                    )
+                except Exception:
+                    print(
+                        "Comparing single file for correctness...\n"
+                        f"  Source:     {src_path}\n"
+                        f"  Downloaded: {dst_file}"
+                    )
+                ok, report = self.compare_files(src_path, dst_file)
+            else:
+                # Directory vs directory comparison
+                src_compare_dir = src_path
+                # Print the exact directories being compared to aid debugging
+                try:
+                    print(
+                        f"Comparing directories for correctness...\n"
+                        f"  Source:     {src_compare_dir.resolve()}\n"
+                        f"  Downloaded: {download_dir.resolve()}"
+                    )
+                except Exception:
+                    # Fallback to non-resolved paths if .resolve() fails
+                    print(
+                        "Comparing directories for correctness...\n"
+                        f"  Source:     {src_compare_dir}\n"
+                        f"  Downloaded: {download_dir}"
+                    )
+                ok, report = self.compare_directories(src_compare_dir, download_dir)
             if ok:
                 print("Correctness OK: Downloaded content matches the source exactly (structure and file contents).")
             else:
@@ -1011,6 +1058,12 @@ class BenchmarkingApp:
         """
         src_dir = Path(src_dir)
         dst_dir = Path(dst_dir)
+        # Measure total comparison time
+        try:
+            import time
+            _cmp_start = time.perf_counter()
+        except Exception:
+            _cmp_start = None
         def list_all(base: Path):
             files = {}
             dirs = set()
@@ -1063,23 +1116,132 @@ class BenchmarkingApp:
 
         # For common files, compare size and hash
         common = sorted(src_set & dst_set)
+        # First, quickly record any size mismatches and build worklist for hashing
+        to_hash = []  # list of tuples (rel, src_fp, dst_fp)
         for rel in common:
             src_fp, src_size = src_files[rel]
             dst_fp, dst_size = dst_files[rel]
             if src_size != dst_size:
                 ok = False
                 report_lines.append(f"Size mismatch: {rel} (src={src_size}, dst={dst_size})")
-                continue
-            # Compute sha256
+            else:
+                to_hash.append((rel, src_fp, dst_fp))
+
+        # Hash the remaining files, potentially in parallel to speed up comparisons on large trees
+        if to_hash:
             try:
-                src_hash = self._sha256_of_file(src_fp)
-                dst_hash = self._sha256_of_file(dst_fp)
-                if src_hash != dst_hash:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                # Allow override via environment variable; choose a conservative default
+                # Default: up to 2x CPU cores, capped at 32, minimum 4
+                import math
+                cpu = os.cpu_count() or 4
+                default_workers = max(4, min(32, cpu * 2))
+                max_workers_env = os.environ.get("SNOWBENCH_HASH_WORKERS")
+                max_workers = int(max_workers_env) if max_workers_env and max_workers_env.isdigit() else default_workers
+
+                def worker(item):
+                    rel, lhs, rhs = item
+                    try:
+                        h1 = self._sha256_of_file(lhs)
+                        h2 = self._sha256_of_file(rhs)
+                        if h1 != h2:
+                            return (False, f"Hash mismatch: {rel}")
+                        return (True, None)
+                    except Exception as e:
+                        return (False, f"Error hashing {rel}: {e}")
+
+                # If very small workload, avoid thread pool overhead
+                if len(to_hash) <= 2:
+                    for item in to_hash:
+                        ok_item, msg = worker(item)
+                        if not ok_item:
+                            ok = False
+                            report_lines.append(msg)
+                else:
+                    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                        futures = [ex.submit(worker, item) for item in to_hash]
+                        for fut in as_completed(futures):
+                            ok_item, msg = fut.result()
+                            if not ok_item and msg:
+                                ok = False
+                                report_lines.append(msg)
+            except Exception as e:
+                # Fallback to sequential hashing on any unexpected executor error
+                for rel, src_fp, dst_fp in to_hash:
+                    try:
+                        if self._sha256_of_file(src_fp) != self._sha256_of_file(dst_fp):
+                            ok = False
+                            report_lines.append(f"Hash mismatch: {rel}")
+                    except Exception as ee:
+                        ok = False
+                        report_lines.append(f"Error hashing {rel}: {ee}")
+
+        # Print elapsed time if timer was started
+        if _cmp_start is not None:
+            try:
+                import time
+                _elapsed = time.perf_counter() - _cmp_start
+                # Keep it concise and always shown during correctness checks
+                print(f"Directory comparison completed in {_elapsed:.3f} seconds.")
+            except Exception:
+                pass
+
+        return ok, "\n".join(report_lines) if report_lines else ""
+
+    def compare_files(self, src_file: Path, dst_file: Path):
+        """Compare two files by size and SHA-256 hash.
+
+        Returns (ok: bool, report: str). Prints elapsed time similarly to directory compare.
+        """
+        src_file = Path(src_file)
+        dst_file = Path(dst_file)
+        # Measure total comparison time
+        try:
+            import time
+            _cmp_start = time.perf_counter()
+        except Exception:
+            _cmp_start = None
+
+        # Existence checks
+        if not src_file.exists():
+            return False, f"Source file not found: {src_file}"
+        if not dst_file.exists():
+            return False, f"Downloaded file not found: {dst_file}"
+
+        ok = True
+        report_lines = []
+
+        # Size compare
+        try:
+            s1 = src_file.stat().st_size
+        except Exception:
+            s1 = None
+        try:
+            s2 = dst_file.stat().st_size
+        except Exception:
+            s2 = None
+        if s1 != s2:
+            ok = False
+            report_lines.append(f"Size mismatch: {src_file.name} (src={s1}, dst={s2})")
+
+        # Hash compare (only if sizes matched)
+        if ok:
+            try:
+                if self._sha256_of_file(src_file) != self._sha256_of_file(dst_file):
                     ok = False
-                    report_lines.append(f"Hash mismatch: {rel}")
+                    report_lines.append(f"Hash mismatch: {src_file.name}")
             except Exception as e:
                 ok = False
-                report_lines.append(f"Error hashing {rel}: {e}")
+                report_lines.append(f"Error hashing {src_file.name}: {e}")
+
+        # Print elapsed time if timer was started
+        if _cmp_start is not None:
+            try:
+                import time
+                _elapsed = time.perf_counter() - _cmp_start
+                print(f"File comparison completed in {_elapsed:.3f} seconds.")
+            except Exception:
+                pass
 
         return ok, "\n".join(report_lines) if report_lines else ""
 

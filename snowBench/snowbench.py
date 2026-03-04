@@ -82,6 +82,48 @@ class BenchmarkingApp:
         self.config['s3_region'] = questionary.text("S3 Region:", default="us-east-1").ask()
         self.save_config()
 
+    # --- Credentials helpers ---
+    def prompt_update_credentials(self):
+        """Prompt the user to update S3 credentials (same flow as initial setup).
+
+        This is invoked when we detect errors like 'api error InvalidAccessKeyId'.
+        """
+        print("\nYour S3 credentials appear to be invalid (InvalidAccessKeyId). Let's update them.")
+        # Reuse the same prompting flow as a new setup.
+        self.prompt_config()
+        # Re-apply tool configurations so all tools (rclone, s5cmd, SnowPlow tools) pick up new secrets.
+        self.configure_tools()
+
+    def _contains_invalid_key_error(self, stdout: str, stderr: str) -> bool:
+        """Detect common signatures indicating invalid access key id from tools.
+
+        We check case-insensitively for:
+        - 'invalidaccesskeyid'
+        - 'invalid access key id'
+        - 'api error invalidaccesskeyid'
+        """
+        combined = f"{stdout or ''}\n{stderr or ''}".lower()
+        return (
+            "invalidaccesskeyid" in combined
+            or "invalid access key id" in combined
+        )
+
+    def _run_with_cred_retry(self, args, *, shell: bool = False, capture_output: bool = True, text: bool = True, env=None):
+        """Run a subprocess and, on InvalidAccessKeyId, prompt to update credentials and retry once.
+
+        Returns the CompletedProcess from the final run.
+        """
+        if env is None:
+            env = self.env
+        # First attempt
+        result = subprocess.run(args, env=env, shell=shell, capture_output=capture_output, text=text)
+        if self._contains_invalid_key_error(result.stdout, result.stderr):
+            # Ask user to update credentials and retry once
+            self.prompt_update_credentials()
+            # Retry with refreshed configs/env
+            result = subprocess.run(args, env=self.env, shell=shell, capture_output=capture_output, text=text)
+        return result
+
     def download_and_extract(self, name, urls):
         url = urls.get(self.os_type)
         if not url:
@@ -301,7 +343,7 @@ class BenchmarkingApp:
         if not rclone_bin:
             return []
 
-        result = subprocess.run(
+        result = self._run_with_cred_retry(
             [rclone_bin, "--config", self.rclone_config_path, "lsf", f"{RCLONE_CONFIG_NAME}:", "--dirs-only"],
             env=self.env,
             capture_output=True,
@@ -372,7 +414,7 @@ class BenchmarkingApp:
         if not rclone_bin:
             return (None, None)
         try:
-            result = subprocess.run(
+            result = self._run_with_cred_retry(
                 [
                     rclone_bin,
                     "--config", self.rclone_config_path,
@@ -427,7 +469,7 @@ class BenchmarkingApp:
                 return
 
             # First attempt: no retries (we often hit missing-bucket situations).
-            result = subprocess.run(
+            result = self._run_with_cred_retry(
                 [
                     rclone_bin,
                     "--config", self.rclone_config_path,
@@ -449,7 +491,7 @@ class BenchmarkingApp:
                 return
 
             # Retry once for non-missing-bucket errors.
-            retry = subprocess.run(
+            retry = self._run_with_cred_retry(
                 [
                     rclone_bin,
                     "--config", self.rclone_config_path,
@@ -480,7 +522,7 @@ class BenchmarkingApp:
 
         # List buckets on the remote; for S3 backends, the remote root corresponds to bucket listing.
         # Use --dirs-only to keep output clean and stable.
-        result = subprocess.run(
+        result = self._run_with_cred_retry(
             [rclone_bin, "--config", self.rclone_config_path, "lsf", f"{RCLONE_CONFIG_NAME}:", "--dirs-only"],
             env=self.env,
             capture_output=True,
@@ -994,12 +1036,12 @@ class BenchmarkingApp:
             if tool == "snowplowGo":
                 raw = f'"{self.tools_paths[tool]}" -u -b {bucket} "{source}"'
                 cmd = self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent)
-                result = subprocess.run(cmd, env=self.env, shell=True)
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif tool == "snowplowRust":
                 raw = f'"{self.tools_paths[tool]}" -b {bucket} "{source}"'
                 cmd = self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent)
-                result = subprocess.run(cmd, env=self.env, shell=True)
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif tool == "snowplowJava":
                 java_path = self.tools_paths.get("java")
@@ -1007,18 +1049,18 @@ class BenchmarkingApp:
                 if java_path and jar_path:
                     raw = f'"{java_path}" -jar "{jar_path}" -b {bucket} "{source}"'
                     cmd = self.wrap_command_with_cwd(raw, Path(jar_path).parent)
-                    result = subprocess.run(cmd, env=self.env, shell=True)
+                    result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                     return result.returncode == 0
                 return False
             elif tool == "s5cmd":
                 s5_bin = self.tools_paths['s5cmd']
                 # Create bucket and upload
                 cmd = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp "{source}" s3://{bucket}'
-                result = subprocess.run(cmd, env=self.env, shell=True)
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif tool == "rclone":
                 cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}'
-                result = subprocess.run(cmd, env=self.env, shell=True)
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
         except Exception as e:
             print(f"Error during upload with {tool}: {e}")
@@ -1029,16 +1071,16 @@ class BenchmarkingApp:
             if tool == "snowplowGo":
                 raw = f'"{self.tools_paths[tool]}" -d -b {bucket} "{dest_dir}"'
                 cmd = self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent)
-                result = subprocess.run(cmd, env=self.env, shell=True)
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif tool == "s5cmd":
                 s5_bin = self.tools_paths['s5cmd']
                 cmd = f'"{s5_bin}" cp s3://{bucket}/* "{dest_dir}"'
-                result = subprocess.run(cmd, env=self.env, shell=True)
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif tool == "rclone":
                 cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 40'
-                result = subprocess.run(cmd, env=self.env, shell=True)
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif tool in ("snowplowRust", "snowplowJava"):
                 print(f"Info: {tool} does not support download mode.")

@@ -53,6 +53,8 @@ class BenchmarkingApp:
         self.config = {}
         self.os_type = platform.system()
         self.tools_paths = {}
+        # Optional: per-program timeout (Linux only)
+        self.max_runtime_seconds: int | None = None
         # Store the actual binary/JAR filenames detected for display in UI
         self.tool_display_names = {}
         # Store all discovered variants per SnowPlow tool and selection mappings
@@ -914,6 +916,25 @@ class BenchmarkingApp:
             }
             selected_tests = list(tests.keys())
 
+        # Optional per-program timeout (Linux only)
+        if self.os_type == "Linux":
+            wants_timeout = questionary.confirm(
+                "Do you want to set a maximum runtime per program?",
+                default=False,
+            ).ask()
+            if wants_timeout:
+                t_str = questionary.text(
+                    "Maximum runtime in seconds (per program). Leave empty or 0 for no limit:",
+                    default="0",
+                ).ask()
+                try:
+                    t_val = int(t_str) if t_str is not None and str(t_str).strip() != "" else 0
+                except Exception:
+                    t_val = 0
+                self.max_runtime_seconds = t_val if t_val > 0 else None
+            else:
+                self.max_runtime_seconds = None
+
         if self.operation_mode != "correctness":
             warmup = int(questionary.text("Warmup runs:", default="3").ask())
             runs = int(questionary.text("Benchmark runs:", default="10").ask())
@@ -1160,7 +1181,13 @@ class BenchmarkingApp:
             hyperfine_cmd.extend(["--prepare", prepare_cmd])
         if cleanup_cmd:
             hyperfine_cmd.extend(["--cleanup", cleanup_cmd])
-        hyperfine_cmd += commands
+        # Apply Linux timeout wrapper if requested
+        final_commands = commands
+        if self.os_type == "Linux" and getattr(self, "max_runtime_seconds", None):
+            timeout_prefix = f"timeout {int(self.max_runtime_seconds)}s "
+            final_commands = [f"{timeout_prefix}{c}" for c in commands]
+
+        hyperfine_cmd += final_commands
 
         try:
             result = subprocess.run(hyperfine_cmd, env=self.env)

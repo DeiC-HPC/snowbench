@@ -53,6 +53,14 @@ class BenchmarkingApp:
         self.config = {}
         self.os_type = platform.system()
         self.tools_paths = {}
+        # Store the actual binary/JAR filenames detected for display in UI
+        self.tool_display_names = {}
+        # Store all discovered variants per SnowPlow tool and selection mappings
+        # Example: tools_variants["snowplowGo"] = [
+        #   {"value": "snowplowGo@@ab12cd34", "path": "/abs/path/snowplowGo-old", "filename": "snowplowGo-old"}, ...]
+        self.tools_variants = {}
+        self.tool_value_to_path = {}
+        self.tool_value_to_base = {}
         self.operation_mode = "upload"  # 'upload' or 'download'
         self.selected_download_bucket = None
         self.download_base_dir = BASE_DIR / "downloads"
@@ -234,41 +242,108 @@ class BenchmarkingApp:
         return None
 
     def check_snowplow_tools(self):
-        tools = {
-            "snowplowGo": SNOWPLOW_DIR / ("snowplowGo.exe" if self.os_type == "Windows" else "snowplowGo"),
-            "snowplowRust": SNOWPLOW_DIR / ("snowplowRust.exe" if self.os_type == "Windows" else "snowplowRust"),
-            "snowplowJava": SNOWPLOW_DIR / "SnowPlow-1.0-SNAPSHOT-jar-with-dependencies.jar"
-        }
-        
-        while True:
-            missing = []
-            for name, path in tools.items():
-                if not path.exists():
-                    missing.append(name)
+        """Detect SnowPlow tools by case-insensitive prefix and collect ALL variants.
+
+        - Go: any file starting with prefix 'snowplowgo' (ignoring case)
+        - Rust: any file starting with prefix 'snowplowrust' (ignoring case)
+        - Java: any .jar starting with prefix 'snowplow' (ignoring case)
+        """
+
+        def all_matches(prefix: str, want_exe: bool = True):
+            """Return all matching file paths in SNOWPLOW_DIR (recursive) whose basename
+            startswith prefix (case-insensitive). If want_exe on non-Windows, also ensure X bit.
+            """
+            cand = []
+            for p in SNOWPLOW_DIR.rglob("*"):
+                if not p.is_file():
+                    continue
+                name_lower = p.name.lower()
+                if not name_lower.startswith(prefix.lower()):
+                    continue
+                if self.os_type == "Windows":
+                    # Prefer .exe for native binaries when requested, but accept exe and bare
+                    if want_exe:
+                        if p.suffix.lower() == ".exe" or "." not in p.name:
+                            cand.append(p)
+                        else:
+                            cand.append(p)
+                    else:
+                        cand.append(p)
                 else:
-                    # On Unix-like systems ensure the SnowPlow binaries are executable to avoid
-                    # errors like: "sh: 1: snowplow/snowplowGo: Permission denied"
-                    if self.os_type != "Windows" and name in ("snowplowGo", "snowplowRust"):
-                        if not os.access(path, os.X_OK):
+                    if want_exe:
+                        # Ensure executable bit, try to set it if missing
+                        if not os.access(p, os.X_OK):
                             try:
-                                path.chmod(0o755)
+                                p.chmod(0o755)
                             except Exception:
                                 pass
-
-                        if not os.access(path, os.X_OK):
-                            missing.append(name)
+                        if not os.access(p, os.X_OK):
                             continue
+                    cand.append(p)
+            # Prefer shorter names (likely the canonical binary), then alphabetical
+            cand = sorted(cand, key=lambda x: (len(x.name), x.name.lower()))
+            return cand
 
-                    # Store absolute paths so commands keep working even if executed with a different cwd.
-                    self.tools_paths[name] = str(path.resolve())
-            
+        def all_jars_with_prefix(prefix: str):
+            cand = []
+            for p in SNOWPLOW_DIR.rglob("*.jar"):
+                if p.name.lower().startswith(prefix.lower()):
+                    cand.append(p)
+            cand = sorted(cand, key=lambda x: (len(x.name), x.name.lower()))
+            return cand
+
+        while True:
+            # Reset state for re-scan
+            for k in ("snowplowGo", "snowplowRust", "snowplowJava"):
+                self.tools_paths.pop(k, None)
+                self.tool_display_names.pop(k, None)
+                self.tools_variants.pop(k, None)
+            self.tool_value_to_path.clear()
+            self.tool_value_to_base.clear()
+
+            go_paths = all_matches("snowplowgo", want_exe=True)
+            rust_paths = all_matches("snowplowrust", want_exe=True)
+            java_jars = all_jars_with_prefix("snowplow")
+
+            missing = []
+
+            # Helper to register variants and choose a primary (shortest) for backward compat
+            import hashlib as _hashlib
+            def _register_variants(base_key: str, paths: list[Path]):
+                if not paths:
+                    return False
+                self.tools_variants[base_key] = []
+                for p in paths:
+                    path_str = str(p.resolve())
+                    h = _hashlib.sha1(path_str.encode("utf-8")).hexdigest()[:8]
+                    value = f"{base_key}@@{h}"
+                    self.tool_value_to_path[value] = path_str
+                    self.tool_value_to_base[value] = base_key
+                    self.tools_variants[base_key].append({
+                        "value": value,
+                        "path": path_str,
+                        "filename": p.name,
+                    })
+                # Pick primary as first (shortest filename)
+                primary = paths[0]
+                self.tools_paths[base_key] = str(primary.resolve())
+                self.tool_display_names[base_key] = primary.name
+                return True
+
+            if not _register_variants("snowplowGo", go_paths):
+                missing.append("snowplowGo")
+            if not _register_variants("snowplowRust", rust_paths):
+                missing.append("snowplowRust")
+            if not _register_variants("snowplowJava", java_jars):
+                missing.append("snowplowJava")
+
             if not missing:
                 return True
 
             print(f"\nWarning: The following SnowPlow tools are missing from {SNOWPLOW_DIR.absolute()}:")
             for m in missing:
                 print(f" - {m}")
-            
+
             action = questionary.select(
                 "SnowPlow tools are missing. What would you like to do?",
                 choices=[
@@ -295,25 +370,46 @@ class BenchmarkingApp:
             subprocess.run(["xdg-open", str(path)])
 
     def configure_tools(self):
-        # snowplowGo and snowplowRust: config.json next to executable
+        # snowplowGo and snowplowRust: config.json next to executable(s)
         config_json = {
             "s3_access_key": self.config['s3_access_key'],
             "s3_secret_key": self.config['s3_secret_key'],
             "s3_url": self.config['s3_url']
         }
+        # Write next to primary paths (back-compat)
         for tool in ["snowplowGo", "snowplowRust"]:
-            if tool in self.tools_paths:
-                conf_path = Path(self.tools_paths[tool]).parent / "config.json"
-                with open(conf_path, 'w') as f:
-                    json.dump(config_json, f, indent=4)
+            if tool in self.tools_paths and self.tools_paths[tool]:
+                try:
+                    conf_path = Path(self.tools_paths[tool]).parent / "config.json"
+                    with open(conf_path, 'w') as f:
+                        json.dump(config_json, f, indent=4)
+                except Exception:
+                    pass
+        # And write next to all discovered variants (so selected versions work out of the box)
+        for tool in ["snowplowGo", "snowplowRust"]:
+            for v in self.tools_variants.get(tool, []):
+                try:
+                    conf_path = Path(v["path"]).parent / "config.json"
+                    with open(conf_path, 'w') as f:
+                        json.dump(config_json, f, indent=4)
+                except Exception:
+                    pass
 
-        # snowplowJava: SnowPlow.properties
-        if "snowplowJava" in self.tools_paths:
-            prop_path = Path(self.tools_paths["snowplowJava"]).parent / "SnowPlow.properties"
-            with open(prop_path, 'w') as f:
-                f.write(f"s3.accessKey={self.config['s3_access_key']}\n")
-                f.write(f"s3.secretKey={self.config['s3_secret_key']}\n")
-                f.write(f"s3.url={self.config['s3_url']}\n")
+        # snowplowJava: SnowPlow.properties (primary + all variants)
+        def _write_java_props(dir_path: Path):
+            try:
+                prop_path = dir_path / "SnowPlow.properties"
+                with open(prop_path, 'w') as f:
+                    f.write(f"s3.accessKey={self.config['s3_access_key']}\n")
+                    f.write(f"s3.secretKey={self.config['s3_secret_key']}\n")
+                    f.write(f"s3.url={self.config['s3_url']}\n")
+            except Exception:
+                pass
+
+        if "snowplowJava" in self.tools_paths and self.tools_paths["snowplowJava"]:
+            _write_java_props(Path(self.tools_paths["snowplowJava"]).parent)
+        for v in self.tools_variants.get("snowplowJava", []):
+            _write_java_props(Path(v["path"]).parent)
 
         # Rclone: rclone.conf
         rclone_conf = BASE_DIR / "rclone.conf"
@@ -698,16 +794,48 @@ class BenchmarkingApp:
             if "snowplowGo" in self.tools_paths:
                 available_tools.append("snowplowGo")
 
+        def _tool_choice_items(keys):
+            items = []
+            for k in keys:
+                label = k
+                if k in self.tool_display_names:
+                    label = f"{k} — {self.tool_display_names[k]}"
+                try:
+                    items.append(questionary.Choice(title=label, value=k))  # type: ignore[attr-defined]
+                except Exception:
+                    items.append(label)
+            return items
+
+        # Expand SnowPlow base tools into per-variant choices
+        def _expand_variants(keys):
+            items = []
+            for k in keys:
+                if k in ("snowplowGo", "snowplowRust", "snowplowJava") and self.tools_variants.get(k):
+                    for v in self.tools_variants[k]:
+                        title = f"{k} — {v['filename']}"
+                        try:
+                            items.append(questionary.Choice(title=title, value=v["value"]))  # type: ignore[attr-defined]
+                        except Exception:
+                            items.append(title)
+                else:
+                    # Non-SnowPlow tools (rclone, s5cmd) remain as base keys
+                    title = k
+                    try:
+                        items.append(questionary.Choice(title=title, value=k))  # type: ignore[attr-defined]
+                    except Exception:
+                        items.append(title)
+            return items
+
         if self.operation_mode == "correctness":
             selected_tool = questionary.select(
                 "Select a tool for the correctness test:",
-                choices=available_tools,
+                choices=_expand_variants(available_tools),
             ).ask()
             selected_tools = [selected_tool] if selected_tool else []
         else:
             selected_tools = questionary.checkbox(
                 "Select tools to benchmark:",
-                choices=available_tools,
+                choices=_expand_variants(available_tools),
                 validate=lambda x: True if len(x) > 0 else "You must select at least one tool"
             ).ask()
 
@@ -942,49 +1070,70 @@ class BenchmarkingApp:
             else:
                 print(f"\nBenchmarks finished with errors. Some reports might be missing in {run_reports_dir.absolute()}")
 
+    # -------------------- Tool resolution helpers --------------------
+    def resolve_base(self, tool_value: str) -> str:
+        """Return the logical base tool for a selected value.
+
+        If the value corresponds to a specific SnowPlow variant, map to its base (e.g., 'snowplowGo').
+        Otherwise, return the value itself (e.g., 'rclone', 's5cmd').
+        """
+        return self.tool_value_to_base.get(tool_value, tool_value)
+
+    def resolve_path(self, tool_value: str) -> str | None:
+        """Return the absolute path to the executable/JAR for the selected tool value.
+
+        For SnowPlow variants, use the mapped path. For non-variants, fall back to tools_paths.
+        """
+        if tool_value in self.tool_value_to_path:
+            return self.tool_value_to_path[tool_value]
+        return self.tools_paths.get(tool_value)
+
     def run_benchmark(self, test_name, source, tools, warmup, runs, report_dir, mode, bucket=None):
         print(f"\n--- Running Benchmark: {test_name} ---")
         
         commands = []
         # Commands should be strings for hyperfine
         for tool in tools:
+            base = getattr(self, 'resolve_base', lambda x: x)(tool)
+            # Resolve binary/jar path for SnowPlow tools; for others keep tools_paths
+            resolved_path = getattr(self, 'resolve_path', lambda x: self.tools_paths.get(x))(tool)
             if mode == "upload":
-                if tool == "snowplowGo":
-                    raw = f'"{self.tools_paths[tool]}" -u -b {bucket} "{source}"'
-                    commands.append(self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent))
-                elif tool == "snowplowRust":
-                    raw = f'"{self.tools_paths[tool]}" -b {bucket} "{source}"'
-                    commands.append(self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent))
-                elif tool == "snowplowJava":
+                if base == "snowplowGo":
+                    raw = f'"{resolved_path}" -u -b {bucket} "{source}"'
+                    commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
+                elif base == "snowplowRust":
+                    raw = f'"{resolved_path}" -b {bucket} "{source}"'
+                    commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
+                elif base == "snowplowJava":
                     java_path = self.tools_paths.get("java")
-                    jar_path = self.tools_paths.get(tool)
+                    jar_path = resolved_path
                     if java_path and jar_path:
                         raw = f'"{java_path}" -jar "{jar_path}" -b {bucket} "{source}"'
                         commands.append(self.wrap_command_with_cwd(raw, Path(jar_path).parent))
                     else:
                         print(f"Warning: Cannot run {tool} benchmark. java or JAR missing.")
-                elif tool == "s5cmd":
+                elif base == "s5cmd":
                     # Use s5cmd itself to create the bucket as part of the benchmark timing
                     s5_bin = self.tools_paths['s5cmd']
                     # Using ';' for cross-platform compatibility (sh/PowerShell)
                     raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp "{source}" s3://{bucket}'
                     commands.append(raw)
-                elif tool == "rclone":
+                elif base == "rclone":
                     commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}')
             else:  # download
-                if tool == "snowplowGo":
+                if base == "snowplowGo":
                     # Only snowplowGo supports download mode per requirements
-                    raw = f'"{self.tools_paths[tool]}" -d -b {bucket} "{source}"'
-                    commands.append(self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent))
-                elif tool == "s5cmd":
+                    raw = f'"{resolved_path}" -d -b {bucket} "{source}"'
+                    commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
+                elif base == "s5cmd":
                     s5_bin = self.tools_paths['s5cmd']
                     # Use cp with wildcard to copy all objects from the bucket into the local folder
                     # Example: s5cmd cp s3://testdata2-x3/* testData2_x3
                     raw = f'"{s5_bin}" cp s3://{bucket}/* "{source}"'
                     commands.append(raw)
-                elif tool == "rclone":
+                elif base == "rclone":
                     commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 40')
-                elif tool in ("snowplowRust", "snowplowJava"):
+                elif base in ("snowplowRust", "snowplowJava"):
                     print(f"Info: {tool} does not support download mode; skipping for download.")
 
         # Hyperfine command
@@ -1033,32 +1182,34 @@ class BenchmarkingApp:
     # -------------------- Correctness helpers --------------------
     def exec_single_upload(self, tool: str, source: str, bucket: str) -> bool:
         try:
-            if tool == "snowplowGo":
-                raw = f'"{self.tools_paths[tool]}" -u -b {bucket} "{source}"'
-                cmd = self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent)
+            base = self.resolve_base(tool)
+            resolved_path = self.resolve_path(tool)
+            if base == "snowplowGo":
+                raw = f'"{resolved_path}" -u -b {bucket} "{source}"'
+                cmd = self.wrap_command_with_cwd(raw, Path(resolved_path).parent)
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
-            elif tool == "snowplowRust":
-                raw = f'"{self.tools_paths[tool]}" -b {bucket} "{source}"'
-                cmd = self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent)
+            elif base == "snowplowRust":
+                raw = f'"{resolved_path}" -b {bucket} "{source}"'
+                cmd = self.wrap_command_with_cwd(raw, Path(resolved_path).parent)
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
-            elif tool == "snowplowJava":
+            elif base == "snowplowJava":
                 java_path = self.tools_paths.get("java")
-                jar_path = self.tools_paths.get(tool)
+                jar_path = resolved_path
                 if java_path and jar_path:
                     raw = f'"{java_path}" -jar "{jar_path}" -b {bucket} "{source}"'
                     cmd = self.wrap_command_with_cwd(raw, Path(jar_path).parent)
                     result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                     return result.returncode == 0
                 return False
-            elif tool == "s5cmd":
+            elif base == "s5cmd":
                 s5_bin = self.tools_paths['s5cmd']
                 # Create bucket and upload
                 cmd = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp "{source}" s3://{bucket}'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
-            elif tool == "rclone":
+            elif base == "rclone":
                 cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
@@ -1068,21 +1219,23 @@ class BenchmarkingApp:
 
     def exec_single_download(self, tool: str, bucket: str, dest_dir: str) -> bool:
         try:
-            if tool == "snowplowGo":
-                raw = f'"{self.tools_paths[tool]}" -d -b {bucket} "{dest_dir}"'
-                cmd = self.wrap_command_with_cwd(raw, Path(self.tools_paths[tool]).parent)
+            base = self.resolve_base(tool)
+            resolved_path = self.resolve_path(tool)
+            if base == "snowplowGo":
+                raw = f'"{resolved_path}" -d -b {bucket} "{dest_dir}"'
+                cmd = self.wrap_command_with_cwd(raw, Path(resolved_path).parent)
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
-            elif tool == "s5cmd":
+            elif base == "s5cmd":
                 s5_bin = self.tools_paths['s5cmd']
                 cmd = f'"{s5_bin}" cp s3://{bucket}/* "{dest_dir}"'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
-            elif tool == "rclone":
+            elif base == "rclone":
                 cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 40'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
-            elif tool in ("snowplowRust", "snowplowJava"):
+            elif base in ("snowplowRust", "snowplowJava"):
                 print(f"Info: {tool} does not support download mode.")
                 return False
         except Exception as e:

@@ -25,7 +25,10 @@ TEST_DATA_DIR = BASE_DIR / "testData2"
 TEST_DATA_DIR_X3 = BASE_DIR / "testData2_x3"
 REPORTS_DIR = BASE_DIR / "reports"
 SNOWPLOW_DIR = BASE_DIR / "snowplow"
-BUCKET_NAME = "bench-bucket-new" #rclone does not purge perfectly, so if we upload a file named . or /, it fucks up. I might fix it for rclone.
+# Default bucket base for tests; actual bucket name is computed per-deployment as
+# "bench-test-<suffix>" using a suffix stored in config (prompted on first run).
+# Note: keep a constant for the prefix only; do not hardcode full bucket names.
+BUCKET_PREFIX = "bench-test-"
 
 # Tool specific details
 RCLONE_CONFIG_NAME = "lumio"
@@ -90,6 +93,8 @@ class BenchmarkingApp:
         self.config['s3_secret_key'] = questionary.password("S3 Secret Key:").ask()
         self.config['s3_url'] = questionary.text("S3 URL (e.g., https://s3.example.com):").ask()
         self.config['s3_region'] = questionary.text("S3 Region:", default="us-east-1").ask()
+        # Prompt for a per-deployment bucket suffix
+        self._prompt_bucket_suffix()
         self.save_config()
 
     # --- Credentials helpers ---
@@ -103,6 +108,63 @@ class BenchmarkingApp:
         self.prompt_config()
         # Re-apply tool configurations so all tools (rclone, s5cmd, SnowPlow tools) pick up new secrets.
         self.configure_tools()
+
+    # --- Bucket helpers ---
+    def _prompt_bucket_suffix(self):
+        """Prompt the user for a deployment-specific bucket suffix if missing.
+
+        The final bucket used for tests is built as f"{BUCKET_PREFIX}<suffix>".
+        """
+        # Generate a simple default (lowercase, 6 random hex chars) when not provided
+        import secrets
+        default_sfx = self.config.get('bucket_suffix')
+        if not default_sfx:
+            default_sfx = secrets.token_hex(3)
+
+        while True:
+            suffix = questionary.text(
+                "Enter a unique suffix for your test bucket (used as '" + BUCKET_PREFIX + "<suffix>'):",
+                default=str(default_sfx)
+            ).ask()
+            if not suffix:
+                print("Suffix cannot be empty. Please try again.")
+                continue
+            # Normalize and validate
+            sfx = str(suffix).strip().lower()
+            # allow only a-z, 0-9, and hyphen
+            import re
+            if not re.fullmatch(r"[a-z0-9-]+", sfx):
+                print("Suffix may only contain lowercase letters, numbers, and hyphens (-). Please try again.")
+                continue
+            # Avoid leading/trailing hyphen that could be confusing (still valid, but we restrict)
+            if sfx.startswith('-') or sfx.endswith('-'):
+                print("Suffix must not start or end with a hyphen (-). Please try again.")
+                continue
+            bucket_name = BUCKET_PREFIX + sfx
+            if len(bucket_name) > 63:
+                print("Resulting bucket name is too long (max 63 characters). Please choose a shorter suffix.")
+                continue
+            self.config['bucket_suffix'] = sfx
+            break
+        # Persist immediately when possible
+        try:
+            self.save_config()
+        except Exception:
+            pass
+
+    def ensure_bucket_suffix(self):
+        """Ensure bucket_suffix exists in config; prompt if missing."""
+        if not self.config.get('bucket_suffix'):
+            print("\nA deployment-specific test bucket suffix is required.")
+            self._prompt_bucket_suffix()
+
+    def get_bucket_name(self) -> str:
+        """Return the test bucket name for this deployment."""
+        sfx = self.config.get('bucket_suffix', '').strip().lower()
+        # Fallback to a generic name if missing (will be corrected by ensure_bucket_suffix in run)
+        if not sfx:
+            return BUCKET_PREFIX + "default"
+        return BUCKET_PREFIX + sfx
 
     def _contains_invalid_key_error(self, stdout: str, stderr: str) -> bool:
         """Detect common signatures indicating invalid access key id from tools.
@@ -558,8 +620,35 @@ class BenchmarkingApp:
         safe_cwd = str(cwd).replace('"', '\\"')
         return f'cd "{safe_cwd}" && {command}'
 
+    def _apply_linux_timeout_to_command(self, cmd: str) -> str:
+        """Place `timeout` only in front of the actual command, not the `cd` prefix.
+
+        On Linux when a per-program timeout is configured, we want commands of the
+        form:
+            cd "/some/dir" && actual-command
+        to become:
+            cd "/some/dir" && timeout Ns actual-command
+
+        For commands without a leading `cd ... &&`, we simply prefix `timeout`.
+        On non-Linux OSes or when no timeout is configured, return the command unchanged.
+        """
+        if self.os_type != "Linux" or not getattr(self, "max_runtime_seconds", None):
+            return cmd
+
+        prefix = f"timeout {int(self.max_runtime_seconds)}s "
+        # If the command begins with a 'cd ... &&', inject timeout after the '&&'
+        if cmd.lstrip().startswith("cd "):
+            and_pos = cmd.find("&&")
+            if and_pos != -1:
+                before = cmd[:and_pos + 2]  # includes '&&'
+                after = cmd[and_pos + 2:].lstrip()
+                return f"{before} {prefix}{after}"
+        # Fallback: prefix the whole command
+        return f"{prefix}{cmd}"
+
     def purge_bucket(self):
-        print(f"Purging bucket {BUCKET_NAME}...")
+        bucket = self.get_bucket_name()
+        print(f"Purging bucket {bucket}...")
         rclone_bin = self.tools_paths.get('rclone')
         if rclone_bin:
             # Avoid noisy 404/NoSuchBucket output by checking whether the bucket exists first.
@@ -573,7 +662,7 @@ class BenchmarkingApp:
                     "--config", self.rclone_config_path,
                     "--retries", "0",
                     "--low-level-retries", "0",
-                    "purge", f"{RCLONE_CONFIG_NAME}:{BUCKET_NAME}",
+                    "purge", f"{RCLONE_CONFIG_NAME}:{bucket}",
                 ],
                 env=self.env,
                 capture_output=True,
@@ -595,7 +684,7 @@ class BenchmarkingApp:
                     "--config", self.rclone_config_path,
                     "--retries", "1",
                     "--low-level-retries", "1",
-                    "purge", f"{RCLONE_CONFIG_NAME}:{BUCKET_NAME}",
+                    "purge", f"{RCLONE_CONFIG_NAME}:{bucket}",
                 ],
                 env=self.env,
                 capture_output=True,
@@ -630,7 +719,7 @@ class BenchmarkingApp:
             # If listing fails, be conservative and allow purge to run (caller handles retry/reporting).
             return True
 
-        bucket_marker = f"{BUCKET_NAME}/"
+        bucket_marker = f"{self.get_bucket_name()}/"
         return bucket_marker in (result.stdout or "").splitlines()
 
     def build_purge_cmd(self):
@@ -713,6 +802,8 @@ class BenchmarkingApp:
     def run(self):
         if not self.load_config():
             self.prompt_config()
+        # Ensure we have a deployment-specific bucket suffix available
+        self.ensure_bucket_suffix()
         
         self.setup_tools()
         
@@ -965,14 +1056,15 @@ class BenchmarkingApp:
             self.purge_bucket()
 
             # Upload
-            print(f"Uploading '{dataset_key}' with {tool} to bucket {BUCKET_NAME}...")
+            _bucket = self.get_bucket_name()
+            print(f"Uploading '{dataset_key}' with {tool} to bucket {_bucket}...")
             # Time the upload step
             try:
                 import time
                 _up_start = time.perf_counter()
             except Exception:
                 _up_start = None
-            if not self.exec_single_upload(tool, source_path, BUCKET_NAME):
+            if not self.exec_single_upload(tool, source_path, _bucket):
                 print("Upload failed; aborting correctness test.")
                 return
             # Print upload elapsed time
@@ -993,7 +1085,7 @@ class BenchmarkingApp:
                 pass
 
             # Download into the standard downloads folder (same convention as Download mode)
-            download_dir = self.download_base_dir / BUCKET_NAME
+            download_dir = self.download_base_dir / _bucket
             try:
                 # Ensure a clean destination to avoid stale files affecting the comparison
                 if download_dir.exists():
@@ -1003,14 +1095,14 @@ class BenchmarkingApp:
                 print(f"Failed to prepare download dir '{download_dir}': {e}")
                 return
 
-            print(f"Downloading from bucket {BUCKET_NAME} with {tool} into '{download_dir}'...")
+            print(f"Downloading from bucket {_bucket} with {tool} into '{download_dir}'...")
             # Time the download step
             try:
                 import time
                 _dl_start = time.perf_counter()
             except Exception:
                 _dl_start = None
-            if not self.exec_single_download(tool, BUCKET_NAME, str(download_dir)):
+            if not self.exec_single_download(tool, _bucket, str(download_dir)):
                 print("Download failed; aborting correctness test.")
                 return
             # Print download elapsed time
@@ -1082,7 +1174,7 @@ class BenchmarkingApp:
                     runs,
                     run_reports_dir,
                     self.operation_mode,
-                    bucket=self.selected_download_bucket if self.operation_mode == "download" else BUCKET_NAME,
+                    bucket=self.selected_download_bucket if self.operation_mode == "download" else self.get_bucket_name(),
                 ):
                     all_successful = False
 
@@ -1172,6 +1264,7 @@ class BenchmarkingApp:
 
         hyperfine_cmd = [
             self.tools_paths['hyperfine'],
+            "-i",  # ignore command failures so benchmark can continue and reports are still generated
             "--warmup", str(warmup),
             "--runs", str(runs),
             "--export-markdown", str(report_md),
@@ -1181,11 +1274,8 @@ class BenchmarkingApp:
             hyperfine_cmd.extend(["--prepare", prepare_cmd])
         if cleanup_cmd:
             hyperfine_cmd.extend(["--cleanup", cleanup_cmd])
-        # Apply Linux timeout wrapper if requested
-        final_commands = commands
-        if self.os_type == "Linux" and getattr(self, "max_runtime_seconds", None):
-            timeout_prefix = f"timeout {int(self.max_runtime_seconds)}s "
-            final_commands = [f"{timeout_prefix}{c}" for c in commands]
+        # Apply Linux timeout wrapper if requested, ensuring it is placed after any leading 'cd ... &&'
+        final_commands = [self._apply_linux_timeout_to_command(c) for c in commands]
 
         hyperfine_cmd += final_commands
 
@@ -1482,6 +1572,8 @@ if __name__ == "__main__":
             if not app.load_config():
                 print(f"Error: Missing {CONFIG_FILE}. Run the benchmark once to configure S3 access first.")
                 sys.exit(1)
+            # Ensure bucket suffix is present to derive the correct bucket name
+            app.ensure_bucket_suffix()
             app.setup_tools()
             app.configure_tools()
             app.purge_bucket()

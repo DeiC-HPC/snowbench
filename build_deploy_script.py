@@ -140,9 +140,11 @@ On each run, `snowbench/snowbench.py` will:
    - `rclone.conf` in the bundle root with a Ceph S3 remote named `lumio`
    - environment variables for `s5cmd`
 
-5. **Generate test data** (only if missing):
-   - Runs `snowplowJava --genTestSet 2` to create `testData2/`
-   - This can take a while (sometimes **10s of minutes**) depending on machine/network.
+5. **Generate selected test data** (only if missing):
+   - On first run, you'll be prompted to select which local datasets to manage: `testData1`, `testData2`, `testData2_x3`, `testData3`, `testData4`.
+   - For sets 1, 2, 3, and 4, the app uses `java TestHelper.java <set>` to generate the data when missing.
+   - `testData2_x3` is prepared by creating three copies of `testData2` as subfolders.
+   - Generation can take a while (sometimes **10s of minutes**) depending on machine/disk.
 
 6. **Run hyperfine benchmarks** for the tools/tests you selected.
 

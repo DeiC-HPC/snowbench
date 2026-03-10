@@ -21,9 +21,11 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 CONFIG_FILE = BASE_DIR / "bench_config.json"
 TOOLS_DIR = BASE_DIR / "tools"
+TEST_DATA1_DIR = BASE_DIR / "testData1"
 TEST_DATA_DIR = BASE_DIR / "testData2"
 TEST_DATA_DIR_X3 = BASE_DIR / "testData2_x3"
 TEST_DATA3_DIR = BASE_DIR / "testData3"
+TEST_DATA4_DIR = BASE_DIR / "testData4"
 REPORTS_DIR = BASE_DIR / "reports"
 SNOWPLOW_DIR = BASE_DIR / "snowplow"
 # Default bucket base for tests; actual bucket name is computed per-deployment as
@@ -96,8 +98,8 @@ class BenchmarkingApp:
         self.config['s3_region'] = questionary.text("S3 Region:", default="us-east-1").ask()
         # Prompt for a per-deployment bucket suffix
         self._prompt_bucket_suffix()
-        # During setup, ask once whether to generate testData3
-        self._ensure_testdata3_choice(saved_only=False)
+        # During setup, ask once which datasets to manage/generate
+        self._ensure_dataset_choices(saved_only=False)
         self.save_config()
 
     # --- Credentials helpers ---
@@ -753,54 +755,8 @@ class BenchmarkingApp:
                 shutil.move(str(legacy_dir), str(TEST_DATA_DIR))
             except Exception as e:
                 print(f"Warning: Failed to move legacy test data from {legacy_dir} to {TEST_DATA_DIR}: {e}")
-        
-        # Ensure base testData2 exists; generate if missing
-        if not (TEST_DATA_DIR.exists() and any(TEST_DATA_DIR.iterdir())):
-            # New approach: use TestHelper.java directly (single-file source execution) to create testData2
-            while True:
-                print("\nGenerating test data with TestHelper.java. This might take a while, even 10s of minutes depending on your system...")
-                java_path = Path(self.tools_paths.get("java", ""))
-                if not java_path or not java_path.exists():
-                    print("Error: JDK not available. Cannot find 'java'.")
-                    return
-
-                # Locate TestHelper.java under the package folder
-                candidates = [
-                    BASE_DIR / "snowbench" / "TestHelper.java",
-                    BASE_DIR / "TestHelper.java",
-                ]
-                test_helper_java = next((p for p in candidates if p.exists()), None)
-                if not test_helper_java:
-                    print("Error: TestHelper.java not found. Cannot generate test data.")
-                    return
-
-                try:
-                    # Run Java single-file source execution: java TestHelper.java 2
-                    run_cmd = [str(java_path), str(test_helper_java), "2"]
-                    subprocess.run(run_cmd, check=True, cwd=str(BASE_DIR))
-                    break
-                except subprocess.CalledProcessError as e:
-                    print(f"Error generating test data: {e}")
-                    if not questionary.confirm("Would you like to try again?").ask():
-                        break
-
-        # Ensure testData2_x3 with three copies exists
-        try:
-            TEST_DATA_DIR_X3.mkdir(exist_ok=True)
-            # Create subfolders testData2_1, testData2_2, testData2_3
-            for i in range(1, 4):
-                sub_name = f"testData2_{i}"
-                dest_dir = TEST_DATA_DIR_X3 / sub_name
-                if dest_dir.exists() and any(dest_dir.iterdir()):
-                    continue  # already populated
-                # If exists but empty, remove to allow copytree
-                if dest_dir.exists():
-                    shutil.rmtree(dest_dir)
-                # Copy contents of TEST_DATA_DIR into dest_dir
-                if TEST_DATA_DIR.exists() and any(TEST_DATA_DIR.iterdir()):
-                    shutil.copytree(TEST_DATA_DIR, dest_dir)
-        except Exception as e:
-            print(f"Warning: Failed to prepare testData2_x3 structure: {e}")
+        # Backward-compat default behavior moved to new unified dataset flow
+        self.ensure_selected_datasets()
 
     def _ensure_testdata3_choice(self, saved_only: bool = True):
         """Ensure we have a persisted user choice about generating testData3.
@@ -827,6 +783,122 @@ class BenchmarkingApp:
         except Exception:
             pass
         return self.config[key]
+
+    def _ensure_dataset_choices(self, saved_only: bool = True):
+        """Persist a per-deployment selection of datasets to prepare.
+
+        Stores list in config under key 'datasets_selected'.
+        Items: 'testData1', 'testData2', 'testData2_x3', 'testData3', 'testData4'
+        """
+        key = "datasets_selected"
+        # Back-compat migration: if an older config has only generate_testData3, derive defaults once
+        if key not in self.config and "generate_testData3" in self.config:
+            default = []
+            # Historically testData2 was always prepared; keep it selected
+            default.append("testData2")
+            if self.config.get("generate_testData3"):
+                default.append("testData3")
+            self.config[key] = default
+            try:
+                self.save_config()
+            except Exception:
+                pass
+        if key in self.config:
+            return self.config[key]
+        if saved_only:
+            return None
+        choices = [
+            questionary.Choice(title="testData1 (varied mix, ~16.7 GB)", value="testData1"),  # type: ignore[attr-defined]
+            questionary.Choice(title="testData2 (multi-GB, ~66.7 GB)", value="testData2"),  # type: ignore[attr-defined]
+            questionary.Choice(title="testData2_x3 (3x copy of testData2)", value="testData2_x3"),  # type: ignore[attr-defined]
+            questionary.Choice(title="testData3 (50k tiny files)", value="testData3"),  # type: ignore[attr-defined]
+            questionary.Choice(title="testData4 (single huge ~100 GB file)", value="testData4"),  # type: ignore[attr-defined]
+        ]
+        print("\nSelect which local datasets this deployment should manage (generate if missing):")
+        selected = questionary.checkbox("Datasets:", choices=choices).ask()
+        # Ensure list type
+        self.config[key] = list(selected or [])
+        try:
+            self.save_config()
+        except Exception:
+            pass
+        return self.config[key]
+
+    def ensure_selected_datasets(self):
+        """Ensure that all user-selected datasets exist locally; generate missing ones.
+
+        Uses `java TestHelper.java <n>` for sets 1..4. Creates testData2_x3 by copying testData2.
+        """
+        selected = self._ensure_dataset_choices(saved_only=False) or []
+
+        # Helper to run TestHelper.java with a given set number
+        def run_java_set(n: int) -> bool:
+            java_path = Path(self.tools_paths.get("java", ""))
+            if not java_path or not java_path.exists():
+                print("Error: JDK not available. Cannot find 'java'.")
+                return False
+            candidates = [
+                BASE_DIR / "snowbench" / "TestHelper.java",
+                BASE_DIR / "TestHelper.java",
+            ]
+            test_helper_java = next((p for p in candidates if p.exists()), None)
+            if not test_helper_java:
+                print("Error: TestHelper.java not found. Cannot generate test data.")
+                return False
+            try:
+                print(f"\nGenerating dataset {n} via 'java TestHelper.java {n}'...")
+                run_cmd = [str(java_path), str(test_helper_java), str(n)]
+                subprocess.run(run_cmd, check=True, cwd=str(BASE_DIR))
+                return True
+            except subprocess.CalledProcessError as e:
+                print(f"Error generating dataset {n}: {e}")
+                return False
+
+        # Map dataset name to (directory, generator)
+        ds_map = {
+            "testData1": (TEST_DATA1_DIR, lambda: run_java_set(1)),
+            "testData2": (TEST_DATA_DIR, lambda: run_java_set(2)),
+            "testData3": (TEST_DATA3_DIR, lambda: run_java_set(3)),
+            "testData4": (TEST_DATA4_DIR, lambda: run_java_set(4)),
+            # testData2_x3 handled separately below
+        }
+
+        # First ensure 1,2,3,4
+        for name, (folder, gen) in ds_map.items():
+            if name not in selected:
+                continue
+            try:
+                if folder.exists() and any(folder.iterdir()):
+                    continue
+            except Exception:
+                # Fall-through to generation if probing fails
+                pass
+            if gen is not None:
+                ok = gen()
+                if not ok:
+                    # Offer retry interactively
+                    if questionary.confirm(f"Retry generation of {name}?").ask():
+                        gen()
+
+        # Now handle testData2_x3 if selected
+        if "testData2_x3" in selected:
+            try:
+                TEST_DATA_DIR_X3.mkdir(exist_ok=True)
+                for i in range(1, 4):
+                    sub_name = f"testData2_{i}"
+                    dest_dir = TEST_DATA_DIR_X3 / sub_name
+                    if dest_dir.exists() and any(dest_dir.iterdir()):
+                        continue
+                    if dest_dir.exists():
+                        shutil.rmtree(dest_dir)
+                    # Ensure base testData2 exists (generate if user also selected it; otherwise generate on-demand)
+                    if not (TEST_DATA_DIR.exists() and any(TEST_DATA_DIR.iterdir())):
+                        # Try to generate base set 2 even if not selected, since x3 depends on it
+                        run_java_set(2)
+                    if TEST_DATA_DIR.exists() and any(TEST_DATA_DIR.iterdir()):
+                        shutil.copytree(TEST_DATA_DIR, dest_dir)
+            except Exception as e:
+                print(f"Warning: Failed to prepare testData2_x3 structure: {e}")
 
     def generate_test_data3(self):
         """Generate the optional small-files dataset testData3 using TestHelper.java set=3.
@@ -870,18 +942,15 @@ class BenchmarkingApp:
         self.ensure_bucket_suffix()
         
         self.setup_tools()
-        
-        # If the user's choice about testData3 wasn't captured during setup (older configs), ask now and persist
-        choice = self._ensure_testdata3_choice(saved_only=False)
-        if choice:
-            # Only generate if user opted in and it's not already present
-            self.generate_test_data3()
+        # Ensure dataset selection is captured and generate selected datasets as needed
+        self._ensure_dataset_choices(saved_only=False)
 
         if not self.check_snowplow_tools():
             # We can still proceed if the user wants to benchmark rclone/s5cmd
             pass
 
         self.configure_tools()
+        # Prepare datasets per selection (uses TestHelper.java for sets 1..4)
         self.generate_test_data()
 
         # Choose operation mode first

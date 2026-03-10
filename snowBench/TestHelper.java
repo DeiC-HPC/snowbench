@@ -39,6 +39,9 @@ public class TestHelper {
             case 3:
                 writeDataSet3();
                 break;
+            case 4:
+                writeDataSet4();
+                break;
             default:
                 throw new IllegalArgumentException("Invalid set value");
         }
@@ -97,6 +100,14 @@ public class TestHelper {
         for (int i = 0; i < 50000; i++) {
             createTestFileKib(random.nextInt(100) + 1, folder + "/RandomSizeSmallFile-" + i + ".bin");
         }
+    }
+
+    private static void writeDataSet4() {
+        Random random = new Random(1);
+
+        String folder = "testData4";
+
+        createTestFileMib(1024 * 100, folder + "/HugeFile.bin");
     }
 
     private static void createTestFileMib(int sizeInMegaBytes, String path) {

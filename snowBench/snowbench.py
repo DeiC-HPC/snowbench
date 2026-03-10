@@ -1122,6 +1122,18 @@ class BenchmarkingApp:
             except Exception:
                 # If checking the directory fails for any reason, just skip adding it
                 pass
+            # If optional testData1 has been generated, make it available as an upload dataset
+            try:
+                if TEST_DATA1_DIR.exists() and any(TEST_DATA1_DIR.iterdir()):
+                    tests["s3_testdata1"] = str(TEST_DATA1_DIR)
+            except Exception:
+                pass
+            # If optional testData4 has been generated, make it available as an upload dataset
+            try:
+                if TEST_DATA4_DIR.exists() and any(TEST_DATA4_DIR.iterdir()):
+                    tests["s3_testdata4"] = str(TEST_DATA4_DIR)
+            except Exception:
+                pass
             # Known (static) stats for each upload testset to avoid recomputing every run
             # Values are derived from prior measurements (du -sh / find) and used for display only.
             precomputed_stats = {
@@ -1133,6 +1145,9 @@ class BenchmarkingApp:
                 "s3_small": (1000, "5.6 GB"),
                 "s3_tiny": (1000, "52 MB"),
                 "s3_testdata3": (1000, "2.4 GB"),
+                # Approximate stats based on TestHelper.java generators
+                "s3_testdata1": (1201, "16.7 GB"),
+                "s3_testdata4": (1, "100 GB"),
             }
 
             # Build checkbox choices with file counts and sizes in the title

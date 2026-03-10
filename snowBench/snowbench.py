@@ -8,6 +8,7 @@ import platform
 import datetime
 from pathlib import Path
 import hashlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Add current directory to path for questionary (bundled)
 sys.path.insert(0, str(Path(__file__).parent))
@@ -863,22 +864,55 @@ class BenchmarkingApp:
             # testData2_x3 handled separately below
         }
 
-        # First ensure 1,2,3,4
+        # First ensure 1,2,3,4 — now in parallel for speedup
+        # Collect work items that actually need generation
+        work_items: list[tuple[str, Path, callable]] = []
         for name, (folder, gen) in ds_map.items():
             if name not in selected:
                 continue
             try:
                 if folder.exists() and any(folder.iterdir()):
-                    continue
+                    continue  # already present
             except Exception:
                 # Fall-through to generation if probing fails
                 pass
             if gen is not None:
-                ok = gen()
+                work_items.append((name, folder, gen))
+
+        failures: list[str] = []
+        if work_items:
+            if len(work_items) == 1:
+                # Keep it simple for single task (preserves original output style)
+                name, _folder, gen = work_items[0]
+                ok = bool(gen())
                 if not ok:
-                    # Offer retry interactively
-                    if questionary.confirm(f"Retry generation of {name}?").ask():
+                    failures.append(name)
+            else:
+                print("\nGenerating selected datasets in parallel for speed...")
+                max_workers = min(len(work_items), os.cpu_count() or 4)
+                with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="dsgen") as ex:
+                    future_to_name = {ex.submit(gen): name for (name, _folder, gen) in work_items}
+                    for fut in as_completed(future_to_name):
+                        name = future_to_name[fut]
+                        ok = False
+                        try:
+                            ok = bool(fut.result())
+                        except Exception as e:
+                            print(f"Error generating dataset {name}: {e}")
+                            ok = False
+                        if not ok:
+                            failures.append(name)
+
+        # Offer interactive retries for any failures (sequential to avoid prompt clashes)
+        if failures:
+            for name in failures:
+                gen = ds_map[name][1]
+                if questionary.confirm(f"Retry generation of {name}?").ask():
+                    try:
                         gen()
+                    except Exception:
+                        # Final failure is just reported silently as before
+                        pass
 
         # Now handle testData2_x3 if selected
         if "testData2_x3" in selected:

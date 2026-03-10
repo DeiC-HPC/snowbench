@@ -23,6 +23,7 @@ CONFIG_FILE = BASE_DIR / "bench_config.json"
 TOOLS_DIR = BASE_DIR / "tools"
 TEST_DATA_DIR = BASE_DIR / "testData2"
 TEST_DATA_DIR_X3 = BASE_DIR / "testData2_x3"
+TEST_DATA3_DIR = BASE_DIR / "testData3"
 REPORTS_DIR = BASE_DIR / "reports"
 SNOWPLOW_DIR = BASE_DIR / "snowplow"
 # Default bucket base for tests; actual bucket name is computed per-deployment as
@@ -95,6 +96,8 @@ class BenchmarkingApp:
         self.config['s3_region'] = questionary.text("S3 Region:", default="us-east-1").ask()
         # Prompt for a per-deployment bucket suffix
         self._prompt_bucket_suffix()
+        # During setup, ask once whether to generate testData3
+        self._ensure_testdata3_choice(saved_only=False)
         self.save_config()
 
     # --- Credentials helpers ---
@@ -799,6 +802,67 @@ class BenchmarkingApp:
         except Exception as e:
             print(f"Warning: Failed to prepare testData2_x3 structure: {e}")
 
+    def _ensure_testdata3_choice(self, saved_only: bool = True):
+        """Ensure we have a persisted user choice about generating testData3.
+
+        - If the choice is already present in config, do nothing.
+        - If not present and saved_only is False, ask the user once and persist.
+        Returns the boolean choice value (or None if unknown/unasked).
+        """
+        key = "generate_testData3"
+        if key in self.config:
+            return self.config.get(key)
+        if saved_only:
+            return None
+        # Warn user about large number of small files and potential slowdown
+        msg = (
+            "Optionally generate 'testData3' now?\n"
+            "This will create ~50,000 small files and may slow down your system during generation."
+        )
+        choice = questionary.confirm(msg, default=False).ask()
+        # Persist the choice
+        self.config[key] = bool(choice)
+        try:
+            self.save_config()
+        except Exception:
+            pass
+        return self.config[key]
+
+    def generate_test_data3(self):
+        """Generate the optional small-files dataset testData3 using TestHelper.java set=3.
+
+        Safe to call multiple times: skips generation if directory already exists and is non-empty.
+        """
+        # If already present and populated, skip
+        try:
+            if TEST_DATA3_DIR.exists() and any(TEST_DATA3_DIR.iterdir()):
+                return
+        except Exception:
+            # If any unexpected error occurs while checking, fall through and attempt generation
+            pass
+
+        java_path = Path(self.tools_paths.get("java", ""))
+        if not java_path or not java_path.exists():
+            print("Warning: JDK/Java not available; cannot generate testData3 right now.")
+            return
+
+        # Locate TestHelper.java under the bundle
+        candidates = [
+            BASE_DIR / "snowbench" / "TestHelper.java",
+            BASE_DIR / "TestHelper.java",
+        ]
+        test_helper_java = next((p for p in candidates if p.exists()), None)
+        if not test_helper_java:
+            print("Warning: TestHelper.java not found; cannot generate testData3.")
+            return
+
+        print("\nGenerating 'testData3' (50k small files). This may take some time and can be IO intensive...")
+        try:
+            run_cmd = [str(java_path), str(test_helper_java), "3"]
+            subprocess.run(run_cmd, check=True, cwd=str(BASE_DIR))
+        except subprocess.CalledProcessError as e:
+            print(f"Error generating testData3: {e}")
+
     def run(self):
         if not self.load_config():
             self.prompt_config()
@@ -807,6 +871,12 @@ class BenchmarkingApp:
         
         self.setup_tools()
         
+        # If the user's choice about testData3 wasn't captured during setup (older configs), ask now and persist
+        choice = self._ensure_testdata3_choice(saved_only=False)
+        if choice:
+            # Only generate if user opted in and it's not already present
+            self.generate_test_data3()
+
         if not self.check_snowplow_tools():
             # We can still proceed if the user wants to benchmark rclone/s5cmd
             pass
@@ -942,6 +1012,13 @@ class BenchmarkingApp:
                 "s3_small": str(TEST_DATA_DIR / "small"),
                 "s3_tiny": str(TEST_DATA_DIR / "tiny")
             }
+            # If optional testData3 has been generated, make it available as an upload dataset
+            try:
+                if TEST_DATA3_DIR.exists() and any(TEST_DATA3_DIR.iterdir()):
+                    tests["s3_testdata3"] = str(TEST_DATA3_DIR)
+            except Exception:
+                # If checking the directory fails for any reason, just skip adding it
+                pass
             # Known (static) stats for each upload testset to avoid recomputing every run
             # Values are derived from prior measurements (du -sh / find) and used for display only.
             precomputed_stats = {
@@ -952,6 +1029,7 @@ class BenchmarkingApp:
                 "s3_bigfile1": (1, "9.8 GB"),
                 "s3_small": (1000, "5.6 GB"),
                 "s3_tiny": (1000, "52 MB"),
+                "s3_testdata3": (1000, "2.4 GB"),
             }
 
             # Build checkbox choices with file counts and sizes in the title

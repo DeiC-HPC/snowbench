@@ -24,12 +24,9 @@ How to build the deploy script
 2) From the project root, run:
    
    Windows (PowerShell):
-   - python -m py_compile snowbench\snowbench.py
-   - python -m py_compile build_deploy_script.py
    - python build_deploy_script.py
    
    Linux/macOS:
-   - python3 -m py_compile snowbench/snowbench.py
    - python3 build_deploy_script.py
 
 This will write a fresh deploy_script.py in the project root. The size will be around 1.8–2.0 MB since it embeds a compressed copy of snowbench/.

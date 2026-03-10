@@ -95,7 +95,7 @@ public class TestHelper {
         String folder = "testData3";
 
         for (int i = 0; i < 50000; i++) {
-            createTestFileKib(random.nextInt(1000) + 1, folder + "/RandomSizeSmallFile-" + i + ".bin");
+            createTestFileKib(random.nextInt(100) + 1, folder + "/RandomSizeSmallFile-" + i + ".bin");
         }
     }
 

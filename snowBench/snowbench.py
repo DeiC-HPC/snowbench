@@ -1003,9 +1003,9 @@ class BenchmarkingApp:
             if not buckets:
                 print("No buckets detected or unable to list buckets via rclone. Please ensure credentials are correct.")
                 return
-            # Build choices with size info per bucket
+            # Build choices with size info per bucket (sorted alphabetically)
             choices = []
-            for b in buckets:
+            for b in sorted(buckets):
                 bytes_val, count_val = self.get_bucket_size(b)
                 if bytes_val is None:
                     title = f"{b} — size: unknown"
@@ -1144,15 +1144,16 @@ class BenchmarkingApp:
                 "s3_bigfile1": (1, "9.8 GB"),
                 "s3_small": (1000, "5.6 GB"),
                 "s3_tiny": (1000, "52 MB"),
-                "s3_testdata3": (1000, "2.4 GB"),
+                "s3_testdata3": (50000, "2.4 GB"),
                 # Approximate stats based on TestHelper.java generators
                 "s3_testdata1": (1201, "16.7 GB"),
                 "s3_testdata4": (1, "100 GB"),
             }
 
-            # Build checkbox choices with file counts and sizes in the title
+            # Build checkbox choices with file counts and sizes in the title (sorted alphabetically by dataset key)
             upload_choices = []
-            for key, path_str in tests.items():
+            for key in sorted(tests.keys()):
+                path_str = tests[key]
                 if key in precomputed_stats:
                     file_count, size_hr = precomputed_stats[key]
                     file_word = "file" if file_count == 1 else "files"

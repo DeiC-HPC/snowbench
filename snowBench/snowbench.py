@@ -1055,10 +1055,13 @@ class BenchmarkingApp:
             if "snowplowRust" in self.tools_paths: available_tools.append("snowplowRust")
             if "snowplowJava" in self.tools_paths: available_tools.append("snowplowJava")
         else:
-            # correctness mode: require a single tool that supports both ways
+            # correctness mode: allow tools that can participate in correctness checks
+            # Include snowplowGo and snowplowRust (Java still excluded for now)
             available_tools = ["rclone", "s5cmd"]
             if "snowplowGo" in self.tools_paths:
                 available_tools.append("snowplowGo")
+            if "snowplowRust" in self.tools_paths:
+                available_tools.append("snowplowRust")
 
         def _tool_choice_items(keys):
             items = []

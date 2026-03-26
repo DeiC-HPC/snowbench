@@ -1044,11 +1044,13 @@ class BenchmarkingApp:
 
         # Selection of tools
         if self.operation_mode == "download":
-            # For download, only allow tools that support download
+            # For download, allow tools that support download
             available_tools = ["rclone", "s5cmd"]
             if "snowplowGo" in self.tools_paths:
                 available_tools.append("snowplowGo")
-            # Explicitly do NOT add snowplowRust or snowplowJava here
+            if "snowplowRust" in self.tools_paths:
+                available_tools.append("snowplowRust")
+            # Explicitly do NOT add snowplowJava here
         elif self.operation_mode == "upload":
             available_tools = ["rclone", "s5cmd"]
             if "snowplowGo" in self.tools_paths: available_tools.append("snowplowGo")
@@ -1207,24 +1209,28 @@ class BenchmarkingApp:
             }
             selected_tests = list(tests.keys())
 
-        # Optional per-program timeout (Linux only)
+        # Optional per-program timeout (Linux only) — not offered in correctness mode
         if self.os_type == "Linux":
-            wants_timeout = questionary.confirm(
-                "Do you want to set a maximum runtime per program?",
-                default=False,
-            ).ask()
-            if wants_timeout:
-                t_str = questionary.text(
-                    "Maximum runtime in seconds (per program). Leave empty or 0 for no limit:",
-                    default="0",
-                ).ask()
-                try:
-                    t_val = int(t_str) if t_str is not None and str(t_str).strip() != "" else 0
-                except Exception:
-                    t_val = 0
-                self.max_runtime_seconds = t_val if t_val > 0 else None
-            else:
+            if self.operation_mode == "correctness":
+                # Ensure no timeout is applied during correctness testing
                 self.max_runtime_seconds = None
+            else:
+                wants_timeout = questionary.confirm(
+                    "Do you want to set a maximum runtime per program?",
+                    default=False,
+                ).ask()
+                if wants_timeout:
+                    t_str = questionary.text(
+                        "Maximum runtime in seconds (per program). Leave empty or 0 for no limit:",
+                        default="0",
+                    ).ask()
+                    try:
+                        t_val = int(t_str) if t_str is not None and str(t_str).strip() != "" else 0
+                    except Exception:
+                        t_val = 0
+                    self.max_runtime_seconds = t_val if t_val > 0 else None
+                else:
+                    self.max_runtime_seconds = None
 
         if self.operation_mode != "correctness":
             warmup = int(questionary.text("Warmup runs:", default="3").ask())
@@ -1435,7 +1441,9 @@ class BenchmarkingApp:
                     commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}')
             else:  # download
                 if base == "snowplowGo":
-                    # Only snowplowGo supports download mode per requirements
+                    raw = f'"{resolved_path}" -d -b {bucket} "{source}"'
+                    commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
+                elif base == "snowplowRust":
                     raw = f'"{resolved_path}" -d -b {bucket} "{source}"'
                     commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
                 elif base == "s5cmd":
@@ -1446,7 +1454,7 @@ class BenchmarkingApp:
                     commands.append(raw)
                 elif base == "rclone":
                     commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 40')
-                elif base in ("snowplowRust", "snowplowJava"):
+                elif base in ("snowplowJava",):
                     print(f"Info: {tool} does not support download mode; skipping for download.")
 
         # Hyperfine command
@@ -1543,6 +1551,11 @@ class BenchmarkingApp:
                 cmd = self.wrap_command_with_cwd(raw, Path(resolved_path).parent)
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
+            elif base == "snowplowRust":
+                raw = f'"{resolved_path}" -d -b {bucket} "{dest_dir}"'
+                cmd = self.wrap_command_with_cwd(raw, Path(resolved_path).parent)
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
+                return result.returncode == 0
             elif base == "s5cmd":
                 s5_bin = self.tools_paths['s5cmd']
                 cmd = f'"{s5_bin}" cp s3://{bucket}/* "{dest_dir}"'
@@ -1552,7 +1565,7 @@ class BenchmarkingApp:
                 cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 40'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
-            elif base in ("snowplowRust", "snowplowJava"):
+            elif base in ("snowplowJava",):
                 print(f"Info: {tool} does not support download mode.")
                 return False
         except Exception as e:

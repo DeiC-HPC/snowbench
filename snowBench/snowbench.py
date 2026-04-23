@@ -1919,6 +1919,12 @@ if __name__ == "__main__":
             src = Path(sys.argv[2])
             staging = Path(sys.argv[3])
             bucket_name = sys.argv[4]
+            # Announce staging start
+            try:
+                print(f"Starting staging: copying data from '{src.resolve()}' to '{staging.resolve()}'...")
+            except Exception:
+                # Fallback if resolve() fails
+                print(f"Starting staging: copying data from '{src}' to '{staging}'...")
             # 1) Optionally purge the bucket (if provided)
             if bucket_name:
                 app = BenchmarkingApp()
@@ -1956,6 +1962,8 @@ if __name__ == "__main__":
                 else:
                     print(f"Error: source path '{src}' does not exist")
                     sys.exit(4)
+                # Announce staging completion
+                print("Staging completed.")
             except Exception as e:
                 print(f"Error staging upload data from '{src}' to '{staging}': {e}")
                 sys.exit(5)

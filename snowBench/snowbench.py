@@ -1002,8 +1002,8 @@ class BenchmarkingApp:
             default="Upload",
         ).ask().lower()
 
-        # If downloading, ask user to choose a bucket and target directory
-        download_target_dir = None
+        # If downloading, ask user to choose one or more buckets and target directories
+        download_target_dir = None  # kept for backward compatibility in later logic (not used now)
         if self.operation_mode == "download":
             # Inform the user that bucket discovery can take a moment
             print("\nFetching buckets (this may take a few seconds)...")
@@ -1028,27 +1028,30 @@ class BenchmarkingApp:
                     # Fallback: plain string (value will equal title) — include raw bucket at start
                     choice = title
                 choices.append(choice)
-
-            answer = questionary.select(
-                "Select the bucket to download:",
+            # Allow selecting multiple buckets (like multiple test datasets in upload mode)
+            answers = questionary.checkbox(
+                "Select bucket(s) to download:",
                 choices=choices,
+                validate=lambda x: True if len(x) > 0 else "You must select at least one bucket",
             ).ask()
-            # If Choice worked, answer is the raw bucket name; if fallback, parse from prefix before ' — '
-            if answer and isinstance(answer, str) and ' — ' in answer and answer not in buckets:
-                answer = answer.split(' — ', 1)[0]
-            self.selected_download_bucket = answer
-
-            # Default target directory: downloads/<bucket>
-            default_dir = str((self.download_base_dir / self.selected_download_bucket).absolute())
-            download_target_dir = questionary.text(
-                "Local directory to download into:", default=default_dir
-            ).ask()
-            # Ensure directory exists
-            try:
-                Path(download_target_dir).mkdir(parents=True, exist_ok=True)
-            except Exception as e:
-                print(f"Failed to create download directory '{download_target_dir}': {e}")
-                return
+            # Normalize answers if we had to fall back to plain strings
+            selected_buckets = []
+            for ans in (answers or []):
+                if isinstance(ans, str) and ' — ' in ans and ans not in buckets:
+                    ans = ans.split(' — ', 1)[0]
+                selected_buckets.append(ans)
+            # Persist the last-selected bucket for any code relying on it
+            self.selected_download_bucket = selected_buckets[-1] if selected_buckets else None
+            # Prepare per-bucket target directories (default to downloads/<bucket>)
+            self._download_targets = {}
+            for b in selected_buckets:
+                default_dir = (self.download_base_dir / b).absolute()
+                try:
+                    default_dir.mkdir(parents=True, exist_ok=True)
+                except Exception as e:
+                    print(f"Failed to create download directory '{default_dir}': {e}")
+                    return
+                self._download_targets[b] = str(default_dir)
 
         # Selection of tools
         if self.operation_mode == "download":
@@ -1211,10 +1214,11 @@ class BenchmarkingApp:
                         item = item.split(" — ", 1)[0]
                     selected_tests.append(item)
         else:
-            # For download mode, we benchmark downloading the whole bucket into the chosen directory
-            tests = {
-                f"download_{self.selected_download_bucket}": download_target_dir
-            }
+            # For download mode, benchmark downloading the selected buckets into their default directories
+            tests = {}
+            for b, target_dir in getattr(self, "_download_targets", {}).items():
+                tests[f"download_{b}"] = target_dir
+            # Run all chosen download tests (one per selected bucket)
             selected_tests = list(tests.keys())
 
         # Optional per-program timeout (Linux only) — not offered in correctness mode

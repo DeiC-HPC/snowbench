@@ -311,7 +311,7 @@ class BenchmarkingApp:
                 return str(p.resolve())
         return None
 
-    def check_snowplow_tools(self):
+    def check_snowplow_tools(self, prompt_user: bool = True):
         """Detect SnowPlow tools by case-insensitive prefix and collect ALL variants.
 
         - Go: any file starting with prefix 'snowplowgo' (ignoring case)
@@ -409,6 +409,14 @@ class BenchmarkingApp:
 
             if not missing:
                 return True
+
+            # If prompting is suppressed (e.g., immediately after automated setup),
+            # do not open an interactive prompt. Log once and continue.
+            if not prompt_user:
+                print(f"\nInfo: Some SnowPlow tools are not present in {SNOWPLOW_DIR.absolute()}. Skipping interactive prompt.")
+                for m in missing:
+                    print(f" - {m}")
+                return False
 
             print(f"\nWarning: The following SnowPlow tools are missing from {SNOWPLOW_DIR.absolute()}:")
             for m in missing:
@@ -979,7 +987,7 @@ class BenchmarkingApp:
         # Ensure dataset selection is captured and generate selected datasets as needed
         self._ensure_dataset_choices(saved_only=False)
 
-        if not self.check_snowplow_tools():
+        if not self.check_snowplow_tools(prompt_user=False):
             # We can still proceed if the user wants to benchmark rclone/s5cmd
             pass
 

@@ -74,6 +74,8 @@ class BenchmarkingApp:
         self.selected_download_bucket = None
         self.download_base_dir = BASE_DIR / "downloads"
         self.correctness_tmp_base = BASE_DIR / "correctness_tmp"
+        # Optional staging directory to upload from (e.g., RAM disk)
+        self.upload_staging_dir: Path | None = None
         
         # Ensure directories exist
         TOOLS_DIR.mkdir(exist_ok=True)
@@ -1053,6 +1055,36 @@ class BenchmarkingApp:
                     return
                 self._download_targets[b] = str(default_dir)
 
+            # Optional: allow overriding the download target base folder (e.g., a RAM disk)
+            try:
+                use_custom_dl = questionary.confirm(
+                    "Use a different base folder to download to? (A subfolder per bucket will be created)",
+                    default=False,
+                ).ask()
+            except Exception:
+                use_custom_dl = False
+            if use_custom_dl:
+                base_dl = questionary.text(
+                    "Enter the base download folder path:",
+                    default=str(self.download_base_dir.absolute()),
+                ).ask()
+                if base_dl:
+                    base_path = Path(base_dl).absolute()
+                    try:
+                        base_path.mkdir(parents=True, exist_ok=True)
+                    except Exception as e:
+                        print(f"Failed to create base download folder '{base_path}': {e}")
+                        return
+                    # Set per-bucket target as a subfolder inside the chosen base
+                    for b in list(self._download_targets.keys()):
+                        target = base_path / b
+                        try:
+                            target.mkdir(parents=True, exist_ok=True)
+                        except Exception as e:
+                            print(f"Failed to create download folder '{target}': {e}")
+                            return
+                        self._download_targets[b] = str(target)
+
         # Selection of tools
         if self.operation_mode == "download":
             # For download, allow tools that support download
@@ -1213,6 +1245,30 @@ class BenchmarkingApp:
                     if isinstance(item, str) and " — " in item and item not in tests:
                         item = item.split(" — ", 1)[0]
                     selected_tests.append(item)
+
+            # Optional: choose a different folder to upload from (staging). We will copy the dataset
+            # into this folder before each run and clean it up after the test completes.
+            if self.operation_mode == "upload":
+                try:
+                    use_stage = questionary.confirm(
+                        "Use a different folder to upload from (staging)?",
+                        default=False,
+                    ).ask()
+                except Exception:
+                    use_stage = False
+                if use_stage:
+                    stage_path_in = questionary.text(
+                        "Enter the staging upload folder path (e.g., a RAM disk directory):",
+                        default=str((BASE_DIR / "upload_staging").absolute()),
+                    ).ask()
+                    if stage_path_in:
+                        stage_path = Path(stage_path_in).absolute()
+                        try:
+                            stage_path.mkdir(parents=True, exist_ok=True)
+                        except Exception as e:
+                            print(f"Failed to create staging folder '{stage_path}': {e}")
+                            return
+                        self.upload_staging_dir = stage_path
         else:
             # For download mode, benchmark downloading the selected buckets into their default directories
             tests = {}
@@ -1429,17 +1485,19 @@ class BenchmarkingApp:
             # Resolve binary/jar path for SnowPlow tools; for others keep tools_paths
             resolved_path = getattr(self, 'resolve_path', lambda x: self.tools_paths.get(x))(tool)
             if mode == "upload":
+                # If a staging directory is configured, we will upload from there
+                effective_source = str(self.upload_staging_dir) if self.upload_staging_dir else source
                 if base == "snowplowGo":
-                    raw = f'"{resolved_path}" -u -b {bucket} "{source}"'
+                    raw = f'"{resolved_path}" -u -b {bucket} "{effective_source}"'
                     commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
                 elif base == "snowplowRust":
-                    raw = f'"{resolved_path}" -b {bucket} "{source}"'
+                    raw = f'"{resolved_path}" -b {bucket} "{effective_source}"'
                     commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
                 elif base == "snowplowJava":
                     java_path = self.tools_paths.get("java")
                     jar_path = resolved_path
                     if java_path and jar_path:
-                        raw = f'"{java_path}" -jar "{jar_path}" -b {bucket} "{source}"'
+                        raw = f'"{java_path}" -jar "{jar_path}" -b {bucket} "{effective_source}"'
                         commands.append(self.wrap_command_with_cwd(raw, Path(jar_path).parent))
                     else:
                         print(f"Warning: Cannot run {tool} benchmark. java or JAR missing.")
@@ -1447,10 +1505,10 @@ class BenchmarkingApp:
                     # Use s5cmd itself to create the bucket as part of the benchmark timing
                     s5_bin = self.tools_paths['s5cmd']
                     # Using ';' for cross-platform compatibility (sh/PowerShell)
-                    raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp --concurrency 50 "{source}" s3://{bucket}'
+                    raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp --concurrency 50 "{effective_source}" s3://{bucket}'
                     commands.append(raw)
                 elif base == "rclone":
-                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}')
+                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}')
             else:  # download
                 if base == "snowplowGo":
                     raw = f'"{resolved_path}" -d -b {bucket} "{source}"'
@@ -1475,12 +1533,19 @@ class BenchmarkingApp:
         
         # Configure prepare/cleanup per mode
         if mode == "upload":
-            prepare_cmd = self.build_purge_cmd()
-            cleanup_cmd = prepare_cmd
+            if self.upload_staging_dir is not None:
+                # Before each run: purge bucket and stage data into the staging folder
+                prepare_cmd = self.build_prepare_upload_cmd(source, str(self.upload_staging_dir), bucket)
+                # After benchmark completes: clean the staging folder
+                cleanup_cmd = self.build_cleanup_dir_cmd(str(self.upload_staging_dir))
+            else:
+                # Legacy behavior: purge bucket before and after
+                prepare_cmd = self.build_purge_cmd()
+                cleanup_cmd = prepare_cmd
         else:
-            # For download: delete the destination folder before each run to ensure clean timings
+            # For download: delete the destination folder before each run and clean after complete
             prepare_cmd = self.build_prepare_download_dir_cmd(source)
-            cleanup_cmd = None
+            cleanup_cmd = self.build_cleanup_dir_cmd(source)
 
         hyperfine_cmd = [
             self.tools_paths['hyperfine'],
@@ -1515,6 +1580,22 @@ class BenchmarkingApp:
         script_path = str(Path(__file__).absolute())
         # Quote path arguments
         return f'"{python_exe}" "{script_path}" --prepare-download-dir "{local_dir}"'
+
+    def build_cleanup_dir_cmd(self, local_dir: str) -> str:
+        """Build a shell command that empties a directory after the test completes."""
+        python_exe = sys.executable
+        script_path = str(Path(__file__).absolute())
+        return f'"{python_exe}" "{script_path}" --cleanup-dir "{local_dir}"'
+
+    def build_prepare_upload_cmd(self, src_path: str, staging_dir: str, bucket: str | None) -> str:
+        """Build a shell command that purges the bucket and stages the upload data.
+
+        Staging means: empty the staging folder and copy contents of src_path into it.
+        """
+        python_exe = sys.executable
+        script_path = str(Path(__file__).absolute())
+        bucket_arg = bucket if bucket is not None else ""
+        return f'"{python_exe}" "{script_path}" --prepare-upload "{src_path}" "{staging_dir}" "{bucket_arg}"'
 
     # -------------------- Correctness helpers --------------------
     def exec_single_upload(self, tool: str, source: str, bucket: str) -> bool:
@@ -1816,6 +1897,68 @@ if __name__ == "__main__":
             except Exception as e:
                 print(f"Error preparing download directory '{target}': {e}")
                 sys.exit(3)
+            sys.exit(0)
+        elif sys.argv[1] == "--cleanup-dir":
+            if len(sys.argv) < 3:
+                print("Error: --cleanup-dir requires a path argument")
+                sys.exit(2)
+            target = Path(sys.argv[2])
+            try:
+                if target.exists():
+                    shutil.rmtree(target)
+                target.mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                print(f"Error cleaning directory '{target}': {e}")
+                sys.exit(3)
+            sys.exit(0)
+        elif sys.argv[1] == "--prepare-upload":
+            # Usage: --prepare-upload <src_path> <staging_dir> <bucket>
+            if len(sys.argv) < 5:
+                print("Error: --prepare-upload requires <src_path> <staging_dir> <bucket>")
+                sys.exit(2)
+            src = Path(sys.argv[2])
+            staging = Path(sys.argv[3])
+            bucket_name = sys.argv[4]
+            # 1) Optionally purge the bucket (if provided)
+            if bucket_name:
+                app = BenchmarkingApp()
+                if not app.load_config():
+                    print(f"Error: Missing {CONFIG_FILE}. Run the benchmark once to configure S3 access first.")
+                    sys.exit(1)
+                app.ensure_bucket_suffix()
+                app.setup_tools()
+                app.configure_tools()
+                # Override derived bucket with provided one if it differs (for download mode bucket selection)
+                try:
+                    app.purge_bucket()
+                except Exception as e:
+                    print(f"Warning: purge step failed or unavailable: {e}")
+            # 2) Clean staging folder
+            try:
+                if staging.exists():
+                    shutil.rmtree(staging)
+                staging.mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                print(f"Error preparing staging directory '{staging}': {e}")
+                sys.exit(3)
+            # 3) Copy data from src to staging
+            try:
+                if src.is_file():
+                    shutil.copy2(src, staging / src.name)
+                elif src.is_dir():
+                    # Copy contents of src into staging (not the top directory itself)
+                    for item in src.iterdir():
+                        dst_item = staging / item.name
+                        if item.is_dir():
+                            shutil.copytree(item, dst_item)
+                        else:
+                            shutil.copy2(item, dst_item)
+                else:
+                    print(f"Error: source path '{src}' does not exist")
+                    sys.exit(4)
+            except Exception as e:
+                print(f"Error staging upload data from '{src}' to '{staging}': {e}")
+                sys.exit(5)
             sys.exit(0)
 
     app = BenchmarkingApp()

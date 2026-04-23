@@ -1435,10 +1435,10 @@ class BenchmarkingApp:
                     # Use s5cmd itself to create the bucket as part of the benchmark timing
                     s5_bin = self.tools_paths['s5cmd']
                     # Using ';' for cross-platform compatibility (sh/PowerShell)
-                    raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp "{source}" s3://{bucket}'
+                    raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp --concurrency 50 "{source}" s3://{bucket}'
                     commands.append(raw)
                 elif base == "rclone":
-                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}')
+                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}')
             else:  # download
                 if base == "snowplowGo":
                     raw = f'"{resolved_path}" -d -b {bucket} "{source}"'
@@ -1450,10 +1450,10 @@ class BenchmarkingApp:
                     s5_bin = self.tools_paths['s5cmd']
                     # Use cp with wildcard to copy all objects from the bucket into the local folder
                     # Example: s5cmd cp s3://testdata2-x3/* testData2_x3
-                    raw = f'"{s5_bin}" cp s3://{bucket}/* "{source}"'
+                    raw = f'"{s5_bin}" cp --concurrency 50 s3://{bucket}/* "{source}"'
                     commands.append(raw)
                 elif base == "rclone":
-                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 40')
+                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50')
                 elif base in ("snowplowJava",):
                     print(f"Info: {tool} does not support download mode; skipping for download.")
 

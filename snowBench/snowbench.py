@@ -1261,7 +1261,8 @@ class BenchmarkingApp:
                     try:
                         linux_shm = Path("/dev/shm")
                         if getattr(self, "os_type", platform.system()) == "Linux" and linux_shm.exists():
-                            default_stage = str(linux_shm)
+                            # Default to a dedicated subfolder under /dev/shm for staging
+                            default_stage = str(linux_shm / "staging")
                         else:
                             default_stage = str((BASE_DIR / "upload_staging").absolute())
                     except Exception:

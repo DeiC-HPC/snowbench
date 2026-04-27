@@ -1257,9 +1257,19 @@ class BenchmarkingApp:
                 except Exception:
                     use_stage = False
                 if use_stage:
+                    # Suggest /dev/shm on Linux (tmpfs) as a fast RAM-backed staging area if available.
+                    try:
+                        linux_shm = Path("/dev/shm")
+                        if getattr(self, "os_type", platform.system()) == "Linux" and linux_shm.exists():
+                            default_stage = str(linux_shm)
+                        else:
+                            default_stage = str((BASE_DIR / "upload_staging").absolute())
+                    except Exception:
+                        default_stage = str((BASE_DIR / "upload_staging").absolute())
+
                     stage_path_in = questionary.text(
                         "Enter the staging upload folder path (e.g., a RAM disk directory):",
-                        default=str((BASE_DIR / "upload_staging").absolute()),
+                        default=default_stage,
                     ).ask()
                     if stage_path_in:
                         stage_path = Path(stage_path_in).absolute()
@@ -1440,6 +1450,19 @@ class BenchmarkingApp:
                 # Only purge the upload bucket when benchmarking uploads
                 if self.operation_mode == "upload":
                     self.purge_bucket()
+                # Determine the correct bucket per test.
+                # In download mode we run one test per selected bucket and must pass that specific bucket,
+                # not a single global/last-selected bucket.
+                if self.operation_mode == "download":
+                    # Tests are created as keys like "download_<bucket>"
+                    if isinstance(test_name, str) and test_name.startswith("download_"):
+                        per_test_bucket = test_name[len("download_") :]
+                    else:
+                        # Fallback: use last-selected if naming doesn't match (shouldn't happen)
+                        per_test_bucket = self.selected_download_bucket
+                else:
+                    per_test_bucket = self.get_bucket_name()
+
                 if not self.run_benchmark(
                     test_name,
                     source_path,
@@ -1448,7 +1471,7 @@ class BenchmarkingApp:
                     runs,
                     run_reports_dir,
                     self.operation_mode,
-                    bucket=self.selected_download_bucket if self.operation_mode == "download" else self.get_bucket_name(),
+                    bucket=per_test_bucket,
                 ):
                     all_successful = False
 
@@ -1534,12 +1557,17 @@ class BenchmarkingApp:
         # Configure prepare/cleanup per mode
         if mode == "upload":
             if self.upload_staging_dir is not None:
-                # Before each run: purge bucket and stage data into the staging folder
-                prepare_cmd = self.build_prepare_upload_cmd(source, str(self.upload_staging_dir), bucket)
-                # After benchmark completes: clean the staging folder
+                # Stage once per test-selection (not per run). Do this immediately before hyperfine.
+                one_time_stage_cmd = self.build_prepare_upload_cmd(source, str(self.upload_staging_dir), "")
+                stage_result = subprocess.run(one_time_stage_cmd, shell=True, env=self.env)
+                if stage_result.returncode != 0:
+                    print("Error: one-time staging failed; aborting this test.")
+                    return False
+                # No per-run prepare for upload mode; keep cleanup after the whole benchmark
+                prepare_cmd = None
                 cleanup_cmd = self.build_cleanup_dir_cmd(str(self.upload_staging_dir))
             else:
-                # Legacy behavior: purge bucket before and after
+                # Legacy behavior: just purge bucket before and after each run
                 prepare_cmd = self.build_purge_cmd()
                 cleanup_cmd = prepare_cmd
         else:

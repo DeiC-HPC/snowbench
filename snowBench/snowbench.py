@@ -76,6 +76,10 @@ class BenchmarkingApp:
         self.correctness_tmp_base = BASE_DIR / "correctness_tmp"
         # Optional staging directory to upload from (e.g., RAM disk)
         self.upload_staging_dir: Path | None = None
+        # Customization for snowplowRust: a list of extra parameter strings to append to the
+        # command line for additional runs, and whether to also include the default run.
+        self.snowplow_rust_param_sets: list[str] = []
+        self.include_default_snowplow_rust: bool = True
         
         # Ensure directories exist
         TOOLS_DIR.mkdir(exist_ok=True)
@@ -1153,6 +1157,42 @@ class BenchmarkingApp:
                 validate=lambda x: True if len(x) > 0 else "You must select at least one tool"
             ).ask()
 
+        # If snowplowRust is among selections, optionally allow the user to define
+        # additional parameterized runs (e.g., "-r 40") that will be executed as
+        # separate hyperfine commands alongside the default one.
+        try:
+            bases = [getattr(self, 'resolve_base', lambda x: x)(t) for t in (selected_tools or [])]
+            if any(b == 'snowplowRust' for b in bases):
+                want_params = questionary.confirm(
+                    "Add one or more extra parameter sets for snowplowRust?",
+                    default=False,
+                ).ask()
+                # Reset any previous session's choices
+                self.snowplow_rust_param_sets = []
+                self.include_default_snowplow_rust = True
+                if want_params:
+                    while True:
+                        p = questionary.text(
+                            "Enter extra parameters for snowplowRust (exclude -b and path):",
+                            default="",
+                        ).ask()
+                        if p and str(p).strip():
+                            self.snowplow_rust_param_sets.append(str(p).strip())
+                        add_more = questionary.confirm(
+                            "Add another parameter set for snowplowRust?",
+                            default=False,
+                        ).ask()
+                        if not add_more:
+                            break
+                    if self.snowplow_rust_param_sets:
+                        self.include_default_snowplow_rust = questionary.confirm(
+                            "Also include the default snowplowRust run without extra parameters?",
+                            default=True,
+                        ).ask()
+        except Exception:
+            # If interactive prompts fail (e.g., non-TTY), fall back to defaults
+            pass
+
         # Selection of tests depends on operation mode
         if self.operation_mode in ("upload", "correctness"):
             tests = {
@@ -1515,8 +1555,15 @@ class BenchmarkingApp:
                     raw = f'"{resolved_path}" -u -b {bucket} "{effective_source}"'
                     commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
                 elif base == "snowplowRust":
-                    raw = f'"{resolved_path}" -b {bucket} "{effective_source}"'
-                    commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
+                    # Build one or more commands: default and/or custom parameterized variants
+                    param_sets = getattr(self, 'snowplow_rust_param_sets', []) or []
+                    include_default = getattr(self, 'include_default_snowplow_rust', True)
+                    if not param_sets or include_default:
+                        raw = f'"{resolved_path}" -b {bucket} "{effective_source}"'
+                        commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
+                    for extra in param_sets:
+                        raw = f'"{resolved_path}" -b {bucket} {extra} "{effective_source}"'
+                        commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
                 elif base == "snowplowJava":
                     java_path = self.tools_paths.get("java")
                     jar_path = resolved_path
@@ -1538,8 +1585,14 @@ class BenchmarkingApp:
                     raw = f'"{resolved_path}" -d -b {bucket} "{source}"'
                     commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
                 elif base == "snowplowRust":
-                    raw = f'"{resolved_path}" -d -b {bucket} "{source}"'
-                    commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
+                    param_sets = getattr(self, 'snowplow_rust_param_sets', []) or []
+                    include_default = getattr(self, 'include_default_snowplow_rust', True)
+                    if not param_sets or include_default:
+                        raw = f'"{resolved_path}" -d -b {bucket} "{source}"'
+                        commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
+                    for extra in param_sets:
+                        raw = f'"{resolved_path}" -d -b {bucket} {extra} "{source}"'
+                        commands.append(self.wrap_command_with_cwd(raw, Path(resolved_path).parent))
                 elif base == "s5cmd":
                     s5_bin = self.tools_paths['s5cmd']
                     # Use cp with wildcard to copy all objects from the bucket into the local folder

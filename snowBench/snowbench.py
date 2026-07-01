@@ -29,6 +29,7 @@ TEST_DATA3_DIR = BASE_DIR / "testData3"
 TEST_DATA4_DIR = BASE_DIR / "testData4"
 REPORTS_DIR = BASE_DIR / "reports"
 SNOWPLOW_DIR = BASE_DIR / "snowplow"
+SNOWCOPY_DIR = BASE_DIR / "snowcopy"
 # Default bucket base for tests; actual bucket name is computed per-deployment as
 # "bench-test-<suffix>" using a suffix stored in config (prompted on first run).
 # Note: keep a constant for the prefix only; do not hardcode full bucket names.
@@ -84,6 +85,7 @@ class BenchmarkingApp:
         # Ensure directories exist
         TOOLS_DIR.mkdir(exist_ok=True)
         SNOWPLOW_DIR.mkdir(exist_ok=True)
+        SNOWCOPY_DIR.mkdir(exist_ok=True)
         REPORTS_DIR.mkdir(exist_ok=True)
 
     def load_config(self):
@@ -318,19 +320,20 @@ class BenchmarkingApp:
         return None
 
     def check_snowplow_tools(self, prompt_user: bool = True):
-        """Detect SnowPlow tools by case-insensitive prefix and collect ALL variants.
+        """Detect SnowPlow and Snowcopy tools by case-insensitive prefix and collect ALL variants.
 
         - Go: any file starting with prefix 'snowplowgo' (ignoring case)
         - Rust: any file starting with prefix 'snowplowrust' (ignoring case)
         - Java: any .jar starting with prefix 'snowplow' (ignoring case)
+        - Snowcopy: any file starting with prefix 'snowcopy' (ignoring case)
         """
 
-        def all_matches(prefix: str, want_exe: bool = True):
-            """Return all matching file paths in SNOWPLOW_DIR (recursive) whose basename
+        def all_matches(prefix: str, want_exe: bool = True, search_dir: Path = SNOWPLOW_DIR):
+            """Return all matching file paths in search_dir (recursive) whose basename
             startswith prefix (case-insensitive). If want_exe on non-Windows, also ensure X bit.
             """
             cand = []
-            for p in SNOWPLOW_DIR.rglob("*"):
+            for p in search_dir.rglob("*"):
                 if not p.is_file():
                     continue
                 name_lower = p.name.lower()
@@ -370,7 +373,7 @@ class BenchmarkingApp:
 
         while True:
             # Reset state for re-scan
-            for k in ("snowplowGo", "snowplowRust", "snowplowJava"):
+            for k in ("snowplowGo", "snowplowRust", "snowplowJava", "snowcopy"):
                 self.tools_paths.pop(k, None)
                 self.tool_display_names.pop(k, None)
                 self.tools_variants.pop(k, None)
@@ -380,6 +383,7 @@ class BenchmarkingApp:
             go_paths = all_matches("snowplowgo", want_exe=True)
             rust_paths = all_matches("snowplowrust", want_exe=True)
             java_jars = all_jars_with_prefix("snowplow")
+            snowcopy_paths = all_matches("snowcopy", want_exe=True, search_dir=SNOWCOPY_DIR)
 
             missing = []
 
@@ -412,6 +416,8 @@ class BenchmarkingApp:
                 missing.append("snowplowRust")
             if not _register_variants("snowplowJava", java_jars):
                 missing.append("snowplowJava")
+            if not _register_variants("snowcopy", snowcopy_paths):
+                missing.append("snowcopy")
 
             if not missing:
                 return True
@@ -513,6 +519,41 @@ class BenchmarkingApp:
         self.env['AWS_REGION'] = self.config['s3_region']
         self.env['AWS_ACCESS_KEY_ID'] = self.config['s3_access_key']
         self.env['AWS_SECRET_ACCESS_KEY'] = self.config['s3_secret_key']
+
+        # Snowcopy: config.json in snowcopy/ and next to all variants
+        snowcopy_config = {
+            "version": 1,
+            "global": {
+                "s3_region": self.config.get('s3_region', 'us-east-1')
+            },
+            "endpoints": [
+                {
+                    "name": "lumio",
+                    "config": {
+                        "s3_access_key": self.config['s3_access_key'],
+                        "s3_secret_key": self.config['s3_secret_key'],
+                        "s3_url": self.config['s3_url'],
+                        "s3_region": self.config.get('s3_region', 'us-east-1')
+                    },
+                    "settings": None
+                }
+            ]
+        }
+        # Write to the base snowcopy folder
+        try:
+            conf_path = SNOWCOPY_DIR / "config.json"
+            with open(conf_path, 'w') as f:
+                json.dump(snowcopy_config, f, indent=4)
+        except Exception:
+            pass
+        # And write next to all discovered variants
+        for v in self.tools_variants.get("snowcopy", []):
+            try:
+                conf_path = Path(v["path"]).parent / "config.json"
+                with open(conf_path, 'w') as f:
+                    json.dump(snowcopy_config, f, indent=4)
+            except Exception:
+                pass
 
     def list_buckets(self):
         """Return a list of bucket names available on the configured S3 endpoint.
@@ -1097,12 +1138,15 @@ class BenchmarkingApp:
                 available_tools.append("snowplowGo")
             if "snowplowRust" in self.tools_paths:
                 available_tools.append("snowplowRust")
+            if "snowcopy" in self.tools_paths:
+                available_tools.append("snowcopy")
             # Explicitly do NOT add snowplowJava here
         elif self.operation_mode == "upload":
             available_tools = ["rclone", "s5cmd"]
             if "snowplowGo" in self.tools_paths: available_tools.append("snowplowGo")
             if "snowplowRust" in self.tools_paths: available_tools.append("snowplowRust")
             if "snowplowJava" in self.tools_paths: available_tools.append("snowplowJava")
+            if "snowcopy" in self.tools_paths: available_tools.append("snowcopy")
         else:
             # correctness mode: allow tools that can participate in correctness checks
             # Include snowplowGo and snowplowRust (Java still excluded for now)
@@ -1111,6 +1155,8 @@ class BenchmarkingApp:
                 available_tools.append("snowplowGo")
             if "snowplowRust" in self.tools_paths:
                 available_tools.append("snowplowRust")
+            if "snowcopy" in self.tools_paths:
+                available_tools.append("snowcopy")
 
         def _tool_choice_items(keys):
             items = []
@@ -1128,7 +1174,7 @@ class BenchmarkingApp:
         def _expand_variants(keys):
             items = []
             for k in keys:
-                if k in ("snowplowGo", "snowplowRust", "snowplowJava") and self.tools_variants.get(k):
+                if k in ("snowplowGo", "snowplowRust", "snowplowJava", "snowcopy") and self.tools_variants.get(k):
                     for v in self.tools_variants[k]:
                         title = f"{k} — {v['filename']}"
                         try:
@@ -1580,6 +1626,9 @@ class BenchmarkingApp:
                     commands.append(raw)
                 elif base == "rclone":
                     commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}')
+                elif base == "snowcopy":
+                    raw = f'"{resolved_path}" "{effective_source}" lumio:{bucket}'
+                    commands.append(raw)
             else:  # download
                 if base == "snowplowGo":
                     raw = f'"{resolved_path}" -d -b {bucket} "{source}"'
@@ -1601,6 +1650,9 @@ class BenchmarkingApp:
                     commands.append(raw)
                 elif base == "rclone":
                     commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50')
+                elif base == "snowcopy":
+                    raw = f'"{resolved_path}" lumio:{bucket} "{source}"'
+                    commands.append(raw)
                 elif base in ("snowplowJava",):
                     print(f"Info: {tool} does not support download mode; skipping for download.")
 
@@ -1713,6 +1765,10 @@ class BenchmarkingApp:
                 cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
+            elif base == "snowcopy":
+                cmd = f'"{resolved_path}" "{source}" lumio:{bucket}'
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
+                return result.returncode == 0
         except Exception as e:
             print(f"Error during upload with {tool}: {e}")
         return False
@@ -1738,6 +1794,10 @@ class BenchmarkingApp:
                 return result.returncode == 0
             elif base == "rclone":
                 cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 40'
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
+                return result.returncode == 0
+            elif base == "snowcopy":
+                cmd = f'"{resolved_path}" lumio:{bucket} "{dest_dir}"'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base in ("snowplowJava",):

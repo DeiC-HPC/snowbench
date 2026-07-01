@@ -1627,7 +1627,8 @@ class BenchmarkingApp:
                 elif base == "rclone":
                     commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}')
                 elif base == "snowcopy":
-                    raw = f'"{resolved_path}" "{effective_source}" lumio:{bucket}'
+                    config_path = SNOWCOPY_DIR / "config.json"
+                    raw = f'"{resolved_path}" --config "{config_path}" "{effective_source}" lumio:{bucket}'
                     commands.append(raw)
             else:  # download
                 if base == "snowplowGo":
@@ -1651,7 +1652,8 @@ class BenchmarkingApp:
                 elif base == "rclone":
                     commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50')
                 elif base == "snowcopy":
-                    raw = f'"{resolved_path}" lumio:{bucket} "{source}"'
+                    config_path = SNOWCOPY_DIR / "config.json"
+                    raw = f'"{resolved_path}" --config "{config_path}" lumio:{bucket} "{source}"'
                     commands.append(raw)
                 elif base in ("snowplowJava",):
                     print(f"Info: {tool} does not support download mode; skipping for download.")
@@ -1766,7 +1768,8 @@ class BenchmarkingApp:
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "snowcopy":
-                cmd = f'"{resolved_path}" "{source}" lumio:{bucket}'
+                config_path = SNOWCOPY_DIR / "config.json"
+                cmd = f'"{resolved_path}" --config "{config_path}" "{source}" lumio:{bucket}'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
         except Exception as e:
@@ -1797,7 +1800,8 @@ class BenchmarkingApp:
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "snowcopy":
-                cmd = f'"{resolved_path}" lumio:{bucket} "{dest_dir}"'
+                config_path = SNOWCOPY_DIR / "config.json"
+                cmd = f'"{resolved_path}" --config "{config_path}" lumio:{bucket} "{dest_dir}"'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base in ("snowplowJava",):

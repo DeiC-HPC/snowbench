@@ -1216,11 +1216,13 @@ class BenchmarkingApp:
                 validate=lambda x: True if len(x) > 0 else "You must select at least one tool"
             ).ask()
 
-        # If snowplowRust is among selections, optionally allow the user to define
+        # If snowplowRust or snowcopy is among selections, optionally allow the user to define
         # additional parameterized runs (e.g., "-r 40") that will be executed as
         # separate hyperfine commands alongside the default one.
         try:
             bases = [getattr(self, 'resolve_base', lambda x: x)(t) for t in (selected_tools or [])]
+            
+            # Handle snowplowRust
             if any(b == 'snowplowRust' for b in bases):
                 want_params = questionary.confirm(
                     "Add one or more extra parameter sets for snowplowRust?",
@@ -1246,6 +1248,35 @@ class BenchmarkingApp:
                     if self.snowplow_rust_param_sets:
                         self.include_default_snowplow_rust = questionary.confirm(
                             "Also include the default snowplowRust run without extra parameters?",
+                            default=True,
+                        ).ask()
+            
+            # Handle snowcopy
+            if any(b == 'snowcopy' for b in bases):
+                want_params = questionary.confirm(
+                    "Add one or more extra parameter sets for snowcopy?",
+                    default=False,
+                ).ask()
+                # Reset any previous session's choices
+                self.snowcopy_param_sets = []
+                self.include_default_snowcopy = True
+                if want_params:
+                    while True:
+                        p = questionary.text(
+                            "Enter extra parameters for snowcopy (exclude --config and paths):",
+                            default="",
+                        ).ask()
+                        if p and str(p).strip():
+                            self.snowcopy_param_sets.append(str(p).strip())
+                        add_more = questionary.confirm(
+                            "Add another parameter set for snowcopy?",
+                            default=False,
+                        ).ask()
+                        if not add_more:
+                            break
+                    if self.snowcopy_param_sets:
+                        self.include_default_snowcopy = questionary.confirm(
+                            "Also include the default snowcopy run without extra parameters?",
                             default=True,
                         ).ask()
         except Exception:

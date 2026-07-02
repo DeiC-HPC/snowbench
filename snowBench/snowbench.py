@@ -1374,6 +1374,12 @@ class BenchmarkingApp:
             # Run all chosen download tests (one per selected bucket)
             selected_tests = list(tests.keys())
 
+        if self.operation_mode == "correctness":
+            mtime_comparison = questionary.confirm(
+                "Also include modified time comparisons for correctness test?",
+                default=False,
+            ).ask()
+
         # Optional per-program timeout (Linux only) — not offered in correctness mode
         if self.os_type == "Linux":
             if self.operation_mode == "correctness":
@@ -1504,7 +1510,7 @@ class BenchmarkingApp:
                         f"  Source:     {src_path}\n"
                         f"  Downloaded: {dst_file}"
                     )
-                ok, report = self.compare_files(src_path, dst_file)
+                ok, report = self.compare_files(src_path, dst_file, mtime_comparison)
             else:
                 # Directory vs directory comparison
                 src_compare_dir = src_path
@@ -1524,7 +1530,10 @@ class BenchmarkingApp:
                     )
                 ok, report = self.compare_directories(src_compare_dir, download_dir)
             if ok:
-                print("Correctness OK: Downloaded content matches the source exactly (structure and file contents).")
+                if mtime_comparison:
+                    print("Correctness OK: Downloaded content matches the source exactly (structure, file contents and modified time).")
+                else:
+                    print("Correctness OK: Downloaded content matches the source exactly (structure and file contents).")
             else:
                 print("Correctness FAILED: Differences detected.")
                 print(report)
@@ -1951,7 +1960,7 @@ class BenchmarkingApp:
 
         return ok, "\n".join(report_lines) if report_lines else ""
 
-    def compare_files(self, src_file: Path, dst_file: Path):
+    def compare_files(self, src_file: Path, dst_file: Path, mtime_comparison: bool):
         """Compare two files by size and SHA-256 hash.
 
         Returns (ok: bool, report: str). Prints elapsed time similarly to directory compare.
@@ -1996,6 +2005,21 @@ class BenchmarkingApp:
             except Exception as e:
                 ok = False
                 report_lines.append(f"Error hashing {src_file.name}: {e}")
+
+        # Mtime compare (if previous comparisons match and mtime_comparison flag set)
+        if ok:
+            if mtime_comparison:
+                try:
+                    s1 = src_file.stat().st_mtime
+                except Exception:
+                    s1 = None
+                try:
+                    s2 = dst_file.stat().st_mtime
+                except Exception:
+                    s2 = None
+                if s1 != s2:
+                    ok = False
+                    report_lines.append(f"Modified time mismatch: {src_file.name} (src={s1}, dst={s2})")
 
         # Print elapsed time if timer was started
         if _cmp_start is not None:

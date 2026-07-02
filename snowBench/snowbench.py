@@ -668,12 +668,22 @@ class BenchmarkingApp:
             # Escape for PowerShell single-quoted strings.
             # In PowerShell, single quotes are escaped by doubling them.
             safe_cwd = str(cwd).replace("'", "''")
-            # Hyperfine uses PowerShell by default on Windows. Use a nested PowerShell
+            # We ensure Hyperfine uses PowerShell on Windows. Use a nested PowerShell
             # invocation to reliably set the working directory for the command.
             # Note: we keep the outer command a single string, as required by hyperfine.
+
+            # Ensure the command uses the call operator '&' if it starts with a quote.
+            cmd_payload = command.strip()
+            if cmd_payload.startswith('"'):
+                cmd_payload = "& " + cmd_payload
+
+            # Escape double quotes for PowerShell when nested in a double-quoted string.
+            # In PowerShell, " inside a double-quoted string can be escaped as `".
+            cmd_payload = cmd_payload.replace('"', '`"')
+
             return (
                 'powershell -NoProfile -Command '
-                f'"Set-Location -LiteralPath \'{safe_cwd}\'; {command}"'
+                f'"Set-Location -LiteralPath \'{safe_cwd}\'; {cmd_payload}"'
             )
 
         # POSIX shell: `cd ...; <command>`
@@ -793,7 +803,10 @@ class BenchmarkingApp:
         """
         python_exe = sys.executable
         script_path = str(Path(__file__).absolute())
-        return f'"{python_exe}" "{script_path}" --purge-bucket'
+        cmd = f'"{python_exe}" "{script_path}" --purge-bucket'
+        if self.os_type == "Windows":
+            cmd = "& " + cmd
+        return cmd
 
     def generate_test_data(self):
         # Migration/compatibility: older versions generated the data under `snowplow/testData2`
@@ -1631,13 +1644,21 @@ class BenchmarkingApp:
                     # Use s5cmd itself to create the bucket as part of the benchmark timing
                     s5_bin = self.tools_paths['s5cmd']
                     # Using ';' for cross-platform compatibility (sh/PowerShell)
-                    raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp --concurrency 50 "{effective_source}" s3://{bucket}'
+                    if self.os_type == "Windows":
+                        raw = f'& "{s5_bin}" mb s3://{bucket} ; & "{s5_bin}" cp --concurrency 50 "{effective_source}" s3://{bucket}'
+                    else:
+                        raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp --concurrency 50 "{effective_source}" s3://{bucket}'
                     commands.append(raw)
                 elif base == "rclone":
-                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}')
+                    raw = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}'
+                    if self.os_type == "Windows":
+                        raw = "& " + raw
+                    commands.append(raw)
                 elif base == "snowcopy":
                     config_path = SNOWCOPY_DIR / "config.json"
                     raw = f'"{resolved_path}" --config "{config_path}" "{effective_source}" lumio:{bucket}'
+                    if self.os_type == "Windows":
+                        raw = "& " + raw
                     commands.append(raw)
             else:  # download
                 if base == "snowplowGo":
@@ -1657,12 +1678,19 @@ class BenchmarkingApp:
                     # Use cp with wildcard to copy all objects from the bucket into the local folder
                     # Example: s5cmd cp s3://testdata2-x3/* testData2_x3
                     raw = f'"{s5_bin}" cp --concurrency 50 s3://{bucket}/* "{source}"'
+                    if self.os_type == "Windows":
+                        raw = "& " + raw
                     commands.append(raw)
                 elif base == "rclone":
-                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50')
+                    raw = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50'
+                    if self.os_type == "Windows":
+                        raw = "& " + raw
+                    commands.append(raw)
                 elif base == "snowcopy":
                     config_path = SNOWCOPY_DIR / "config.json"
                     raw = f'"{resolved_path}" --config "{config_path}" lumio:{bucket} "{source}"'
+                    if self.os_type == "Windows":
+                        raw = "& " + raw
                     commands.append(raw)
                 elif base in ("snowplowJava",):
                     print(f"Info: {tool} does not support download mode; skipping for download.")
@@ -1676,7 +1704,11 @@ class BenchmarkingApp:
             if self.upload_staging_dir is not None:
                 # Stage once per test-selection (not per run). Do this immediately before hyperfine.
                 one_time_stage_cmd = self.build_prepare_upload_cmd(source, str(self.upload_staging_dir), "")
-                stage_result = subprocess.run(one_time_stage_cmd, shell=True, env=self.env)
+                if self.os_type == "Windows":
+                    # Run via powershell to support the '&' operator and quoted paths
+                    stage_result = subprocess.run(['powershell', '-NoProfile', '-Command', one_time_stage_cmd], env=self.env)
+                else:
+                    stage_result = subprocess.run(one_time_stage_cmd, shell=True, env=self.env)
                 if stage_result.returncode != 0:
                     print("Error: one-time staging failed; aborting this test.")
                     return False
@@ -1700,6 +1732,11 @@ class BenchmarkingApp:
             "--export-markdown", str(report_md),
             "--export-json", str(report_json),
         ]
+        if self.os_type == "Windows":
+            # Explicitly use PowerShell on Windows to support the '&' operator and quoted paths
+            # that we use in our command strings.
+            hyperfine_cmd.extend(["--shell", "powershell"])
+
         if prepare_cmd:
             hyperfine_cmd.extend(["--prepare", prepare_cmd])
         if cleanup_cmd:
@@ -1724,13 +1761,19 @@ class BenchmarkingApp:
         python_exe = sys.executable
         script_path = str(Path(__file__).absolute())
         # Quote path arguments
-        return f'"{python_exe}" "{script_path}" --prepare-download-dir "{local_dir}"'
+        cmd = f'"{python_exe}" "{script_path}" --prepare-download-dir "{local_dir}"'
+        if self.os_type == "Windows":
+            cmd = "& " + cmd
+        return cmd
 
     def build_cleanup_dir_cmd(self, local_dir: str) -> str:
         """Build a shell command that empties a directory after the test completes."""
         python_exe = sys.executable
         script_path = str(Path(__file__).absolute())
-        return f'"{python_exe}" "{script_path}" --cleanup-dir "{local_dir}"'
+        cmd = f'"{python_exe}" "{script_path}" --cleanup-dir "{local_dir}"'
+        if self.os_type == "Windows":
+            cmd = "& " + cmd
+        return cmd
 
     def build_prepare_upload_cmd(self, src_path: str, staging_dir: str, bucket: str | None) -> str:
         """Build a shell command that purges the bucket and stages the upload data.
@@ -1740,7 +1783,10 @@ class BenchmarkingApp:
         python_exe = sys.executable
         script_path = str(Path(__file__).absolute())
         bucket_arg = bucket if bucket is not None else ""
-        return f'"{python_exe}" "{script_path}" --prepare-upload "{src_path}" "{staging_dir}" "{bucket_arg}"'
+        cmd = f'"{python_exe}" "{script_path}" --prepare-upload "{src_path}" "{staging_dir}" "{bucket_arg}"'
+        if self.os_type == "Windows":
+            cmd = "& " + cmd
+        return cmd
 
     # -------------------- Correctness helpers --------------------
     def exec_single_upload(self, tool: str, source: str, bucket: str) -> bool:
@@ -1769,7 +1815,11 @@ class BenchmarkingApp:
             elif base == "s5cmd":
                 s5_bin = self.tools_paths['s5cmd']
                 # Create bucket and upload
-                cmd = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp "{source}" s3://{bucket}'
+                if self.os_type == "Windows":
+                    # Use '&&' for cmd.exe; ';' is not a command separator in CMD.
+                    cmd = f'"{s5_bin}" mb s3://{bucket} && "{s5_bin}" cp "{source}" s3://{bucket}'
+                else:
+                    cmd = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp "{source}" s3://{bucket}'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "rclone":

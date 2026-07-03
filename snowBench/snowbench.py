@@ -29,6 +29,7 @@ TEST_DATA3_DIR = BASE_DIR / "testData3"
 TEST_DATA4_DIR = BASE_DIR / "testData4"
 REPORTS_DIR = BASE_DIR / "reports"
 SNOWPLOW_DIR = BASE_DIR / "snowplow"
+SNOWCOPY_DIR = BASE_DIR / "snowcopy"
 # Default bucket base for tests; actual bucket name is computed per-deployment as
 # "bench-test-<suffix>" using a suffix stored in config (prompted on first run).
 # Note: keep a constant for the prefix only; do not hardcode full bucket names.
@@ -84,6 +85,7 @@ class BenchmarkingApp:
         # Ensure directories exist
         TOOLS_DIR.mkdir(exist_ok=True)
         SNOWPLOW_DIR.mkdir(exist_ok=True)
+        SNOWCOPY_DIR.mkdir(exist_ok=True)
         REPORTS_DIR.mkdir(exist_ok=True)
 
     def load_config(self):
@@ -318,19 +320,20 @@ class BenchmarkingApp:
         return None
 
     def check_snowplow_tools(self, prompt_user: bool = True):
-        """Detect SnowPlow tools by case-insensitive prefix and collect ALL variants.
+        """Detect SnowPlow and Snowcopy tools by case-insensitive prefix and collect ALL variants.
 
         - Go: any file starting with prefix 'snowplowgo' (ignoring case)
         - Rust: any file starting with prefix 'snowplowrust' (ignoring case)
         - Java: any .jar starting with prefix 'snowplow' (ignoring case)
+        - Snowcopy: any file starting with prefix 'snowcopy' (ignoring case)
         """
 
-        def all_matches(prefix: str, want_exe: bool = True):
-            """Return all matching file paths in SNOWPLOW_DIR (recursive) whose basename
+        def all_matches(prefix: str, want_exe: bool = True, search_dir: Path = SNOWPLOW_DIR):
+            """Return all matching file paths in search_dir (recursive) whose basename
             startswith prefix (case-insensitive). If want_exe on non-Windows, also ensure X bit.
             """
             cand = []
-            for p in SNOWPLOW_DIR.rglob("*"):
+            for p in search_dir.rglob("*"):
                 if not p.is_file():
                     continue
                 name_lower = p.name.lower()
@@ -370,7 +373,7 @@ class BenchmarkingApp:
 
         while True:
             # Reset state for re-scan
-            for k in ("snowplowGo", "snowplowRust", "snowplowJava"):
+            for k in ("snowplowGo", "snowplowRust", "snowplowJava", "snowcopy"):
                 self.tools_paths.pop(k, None)
                 self.tool_display_names.pop(k, None)
                 self.tools_variants.pop(k, None)
@@ -380,6 +383,7 @@ class BenchmarkingApp:
             go_paths = all_matches("snowplowgo", want_exe=True)
             rust_paths = all_matches("snowplowrust", want_exe=True)
             java_jars = all_jars_with_prefix("snowplow")
+            snowcopy_paths = all_matches("snowcopy", want_exe=True, search_dir=SNOWCOPY_DIR)
 
             missing = []
 
@@ -412,6 +416,8 @@ class BenchmarkingApp:
                 missing.append("snowplowRust")
             if not _register_variants("snowplowJava", java_jars):
                 missing.append("snowplowJava")
+            if not _register_variants("snowcopy", snowcopy_paths):
+                missing.append("snowcopy")
 
             if not missing:
                 return True
@@ -513,6 +519,41 @@ class BenchmarkingApp:
         self.env['AWS_REGION'] = self.config['s3_region']
         self.env['AWS_ACCESS_KEY_ID'] = self.config['s3_access_key']
         self.env['AWS_SECRET_ACCESS_KEY'] = self.config['s3_secret_key']
+
+        # Snowcopy: config.json in snowcopy/ and next to all variants
+        snowcopy_config = {
+            "version": 1,
+            "global": {
+                "s3_region": self.config.get('s3_region', 'us-east-1')
+            },
+            "endpoints": [
+                {
+                    "name": "lumio",
+                    "config": {
+                        "s3_access_key": self.config['s3_access_key'],
+                        "s3_secret_key": self.config['s3_secret_key'],
+                        "s3_url": self.config['s3_url'],
+                        "s3_region": self.config.get('s3_region', 'us-east-1')
+                    },
+                    "settings": None
+                }
+            ]
+        }
+        # Write to the base snowcopy folder
+        try:
+            conf_path = SNOWCOPY_DIR / "config.json"
+            with open(conf_path, 'w') as f:
+                json.dump(snowcopy_config, f, indent=4)
+        except Exception:
+            pass
+        # And write next to all discovered variants
+        for v in self.tools_variants.get("snowcopy", []):
+            try:
+                conf_path = Path(v["path"]).parent / "config.json"
+                with open(conf_path, 'w') as f:
+                    json.dump(snowcopy_config, f, indent=4)
+            except Exception:
+                pass
 
     def list_buckets(self):
         """Return a list of bucket names available on the configured S3 endpoint.
@@ -627,12 +668,22 @@ class BenchmarkingApp:
             # Escape for PowerShell single-quoted strings.
             # In PowerShell, single quotes are escaped by doubling them.
             safe_cwd = str(cwd).replace("'", "''")
-            # Hyperfine uses PowerShell by default on Windows. Use a nested PowerShell
+            # We ensure Hyperfine uses PowerShell on Windows. Use a nested PowerShell
             # invocation to reliably set the working directory for the command.
             # Note: we keep the outer command a single string, as required by hyperfine.
+
+            # Ensure the command uses the call operator '&' if it starts with a quote.
+            cmd_payload = command.strip()
+            if cmd_payload.startswith('"'):
+                cmd_payload = "& " + cmd_payload
+
+            # Escape double quotes for PowerShell when nested in a double-quoted string.
+            # In PowerShell, " inside a double-quoted string can be escaped as `".
+            cmd_payload = cmd_payload.replace('"', '`"')
+
             return (
                 'powershell -NoProfile -Command '
-                f'"Set-Location -LiteralPath \'{safe_cwd}\'; {command}"'
+                f'"Set-Location -LiteralPath \'{safe_cwd}\'; {cmd_payload}"'
             )
 
         # POSIX shell: `cd ...; <command>`
@@ -752,7 +803,10 @@ class BenchmarkingApp:
         """
         python_exe = sys.executable
         script_path = str(Path(__file__).absolute())
-        return f'"{python_exe}" "{script_path}" --purge-bucket'
+        cmd = f'"{python_exe}" "{script_path}" --purge-bucket'
+        if self.os_type == "Windows":
+            cmd = "& " + cmd
+        return cmd
 
     def generate_test_data(self):
         # Migration/compatibility: older versions generated the data under `snowplow/testData2`
@@ -1097,12 +1151,15 @@ class BenchmarkingApp:
                 available_tools.append("snowplowGo")
             if "snowplowRust" in self.tools_paths:
                 available_tools.append("snowplowRust")
+            if "snowcopy" in self.tools_paths:
+                available_tools.append("snowcopy")
             # Explicitly do NOT add snowplowJava here
         elif self.operation_mode == "upload":
             available_tools = ["rclone", "s5cmd"]
             if "snowplowGo" in self.tools_paths: available_tools.append("snowplowGo")
             if "snowplowRust" in self.tools_paths: available_tools.append("snowplowRust")
             if "snowplowJava" in self.tools_paths: available_tools.append("snowplowJava")
+            if "snowcopy" in self.tools_paths: available_tools.append("snowcopy")
         else:
             # correctness mode: allow tools that can participate in correctness checks
             # Include snowplowGo and snowplowRust (Java still excluded for now)
@@ -1111,6 +1168,8 @@ class BenchmarkingApp:
                 available_tools.append("snowplowGo")
             if "snowplowRust" in self.tools_paths:
                 available_tools.append("snowplowRust")
+            if "snowcopy" in self.tools_paths:
+                available_tools.append("snowcopy")
 
         def _tool_choice_items(keys):
             items = []
@@ -1128,7 +1187,7 @@ class BenchmarkingApp:
         def _expand_variants(keys):
             items = []
             for k in keys:
-                if k in ("snowplowGo", "snowplowRust", "snowplowJava") and self.tools_variants.get(k):
+                if k in ("snowplowGo", "snowplowRust", "snowplowJava", "snowcopy") and self.tools_variants.get(k):
                     for v in self.tools_variants[k]:
                         title = f"{k} — {v['filename']}"
                         try:
@@ -1157,11 +1216,13 @@ class BenchmarkingApp:
                 validate=lambda x: True if len(x) > 0 else "You must select at least one tool"
             ).ask()
 
-        # If snowplowRust is among selections, optionally allow the user to define
+        # If snowplowRust or snowcopy is among selections, optionally allow the user to define
         # additional parameterized runs (e.g., "-r 40") that will be executed as
         # separate hyperfine commands alongside the default one.
         try:
             bases = [getattr(self, 'resolve_base', lambda x: x)(t) for t in (selected_tools or [])]
+            
+            # Handle snowplowRust
             if any(b == 'snowplowRust' for b in bases):
                 want_params = questionary.confirm(
                     "Add one or more extra parameter sets for snowplowRust?",
@@ -1187,6 +1248,35 @@ class BenchmarkingApp:
                     if self.snowplow_rust_param_sets:
                         self.include_default_snowplow_rust = questionary.confirm(
                             "Also include the default snowplowRust run without extra parameters?",
+                            default=True,
+                        ).ask()
+            
+            # Handle snowcopy
+            if any(b == 'snowcopy' for b in bases):
+                want_params = questionary.confirm(
+                    "Add one or more extra parameter sets for snowcopy?",
+                    default=False,
+                ).ask()
+                # Reset any previous session's choices
+                self.snowcopy_param_sets = []
+                self.include_default_snowcopy = True
+                if want_params:
+                    while True:
+                        p = questionary.text(
+                            "Enter extra parameters for snowcopy (exclude --config and paths):",
+                            default="",
+                        ).ask()
+                        if p and str(p).strip():
+                            self.snowcopy_param_sets.append(str(p).strip())
+                        add_more = questionary.confirm(
+                            "Add another parameter set for snowcopy?",
+                            default=False,
+                        ).ask()
+                        if not add_more:
+                            break
+                    if self.snowcopy_param_sets:
+                        self.include_default_snowcopy = questionary.confirm(
+                            "Also include the default snowcopy run without extra parameters?",
                             default=True,
                         ).ask()
         except Exception:
@@ -1328,6 +1418,12 @@ class BenchmarkingApp:
             # Run all chosen download tests (one per selected bucket)
             selected_tests = list(tests.keys())
 
+        if self.operation_mode == "correctness":
+            mtime_comparison = questionary.confirm(
+                "Also include modified time comparisons for correctness test?",
+                default=False,
+            ).ask()
+
         # Optional per-program timeout (Linux only) — not offered in correctness mode
         if self.os_type == "Linux":
             if self.operation_mode == "correctness":
@@ -1458,7 +1554,7 @@ class BenchmarkingApp:
                         f"  Source:     {src_path}\n"
                         f"  Downloaded: {dst_file}"
                     )
-                ok, report = self.compare_files(src_path, dst_file)
+                ok, report = self.compare_files(src_path, dst_file, mtime_comparison)
             else:
                 # Directory vs directory comparison
                 src_compare_dir = src_path
@@ -1478,7 +1574,10 @@ class BenchmarkingApp:
                     )
                 ok, report = self.compare_directories(src_compare_dir, download_dir)
             if ok:
-                print("Correctness OK: Downloaded content matches the source exactly (structure and file contents).")
+                if mtime_comparison:
+                    print("Correctness OK: Downloaded content matches the source exactly (structure, file contents and modified time).")
+                else:
+                    print("Correctness OK: Downloaded content matches the source exactly (structure and file contents).")
             else:
                 print("Correctness FAILED: Differences detected.")
                 print(report)
@@ -1576,10 +1675,31 @@ class BenchmarkingApp:
                     # Use s5cmd itself to create the bucket as part of the benchmark timing
                     s5_bin = self.tools_paths['s5cmd']
                     # Using ';' for cross-platform compatibility (sh/PowerShell)
-                    raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp --concurrency 50 "{effective_source}" s3://{bucket}'
+                    if self.os_type == "Windows":
+                        raw = f'& "{s5_bin}" mb s3://{bucket} ; & "{s5_bin}" cp --concurrency 50 "{effective_source}" s3://{bucket}'
+                    else:
+                        raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp --concurrency 50 "{effective_source}" s3://{bucket}'
                     commands.append(raw)
                 elif base == "rclone":
-                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}')
+                    raw = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}'
+                    if self.os_type == "Windows":
+                        raw = "& " + raw
+                    commands.append(raw)
+                elif base == "snowcopy":
+                    # Build one or more commands: default and/or custom parameterized variants
+                    config_path = SNOWCOPY_DIR / "config.json"
+                    param_sets = getattr(self, 'snowcopy_param_sets', []) or []
+                    include_default = getattr(self, 'include_default_snowcopy', True)
+                    if not param_sets or include_default:
+                        raw = f'"{resolved_path}" --config "{config_path}" "{effective_source}" lumio:{bucket}'
+                        if self.os_type == "Windows":
+                            raw = "& " + raw
+                        commands.append(raw)
+                    for extra in param_sets:
+                        raw = f'"{resolved_path}" --config "{config_path}" {extra} "{effective_source}" lumio:{bucket}'
+                        if self.os_type == "Windows":
+                            raw = "& " + raw
+                        commands.append(raw)
             else:  # download
                 if base == "snowplowGo":
                     raw = f'"{resolved_path}" -d -b {bucket} "{source}"'
@@ -1598,9 +1718,20 @@ class BenchmarkingApp:
                     # Use cp with wildcard to copy all objects from the bucket into the local folder
                     # Example: s5cmd cp s3://testdata2-x3/* testData2_x3
                     raw = f'"{s5_bin}" cp --concurrency 50 s3://{bucket}/* "{source}"'
+                    if self.os_type == "Windows":
+                        raw = "& " + raw
                     commands.append(raw)
                 elif base == "rclone":
-                    commands.append(f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50')
+                    raw = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50'
+                    if self.os_type == "Windows":
+                        raw = "& " + raw
+                    commands.append(raw)
+                elif base == "snowcopy":
+                    config_path = SNOWCOPY_DIR / "config.json"
+                    raw = f'"{resolved_path}" --config "{config_path}" lumio:{bucket} "{source}"'
+                    if self.os_type == "Windows":
+                        raw = "& " + raw
+                    commands.append(raw)
                 elif base in ("snowplowJava",):
                     print(f"Info: {tool} does not support download mode; skipping for download.")
 
@@ -1613,7 +1744,11 @@ class BenchmarkingApp:
             if self.upload_staging_dir is not None:
                 # Stage once per test-selection (not per run). Do this immediately before hyperfine.
                 one_time_stage_cmd = self.build_prepare_upload_cmd(source, str(self.upload_staging_dir), "")
-                stage_result = subprocess.run(one_time_stage_cmd, shell=True, env=self.env)
+                if self.os_type == "Windows":
+                    # Run via powershell to support the '&' operator and quoted paths
+                    stage_result = subprocess.run(['powershell', '-NoProfile', '-Command', one_time_stage_cmd], env=self.env)
+                else:
+                    stage_result = subprocess.run(one_time_stage_cmd, shell=True, env=self.env)
                 if stage_result.returncode != 0:
                     print("Error: one-time staging failed; aborting this test.")
                     return False
@@ -1637,6 +1772,11 @@ class BenchmarkingApp:
             "--export-markdown", str(report_md),
             "--export-json", str(report_json),
         ]
+        if self.os_type == "Windows":
+            # Explicitly use PowerShell on Windows to support the '&' operator and quoted paths
+            # that we use in our command strings.
+            hyperfine_cmd.extend(["--shell", "powershell"])
+
         if prepare_cmd:
             hyperfine_cmd.extend(["--prepare", prepare_cmd])
         if cleanup_cmd:
@@ -1661,13 +1801,19 @@ class BenchmarkingApp:
         python_exe = sys.executable
         script_path = str(Path(__file__).absolute())
         # Quote path arguments
-        return f'"{python_exe}" "{script_path}" --prepare-download-dir "{local_dir}"'
+        cmd = f'"{python_exe}" "{script_path}" --prepare-download-dir "{local_dir}"'
+        if self.os_type == "Windows":
+            cmd = "& " + cmd
+        return cmd
 
     def build_cleanup_dir_cmd(self, local_dir: str) -> str:
         """Build a shell command that empties a directory after the test completes."""
         python_exe = sys.executable
         script_path = str(Path(__file__).absolute())
-        return f'"{python_exe}" "{script_path}" --cleanup-dir "{local_dir}"'
+        cmd = f'"{python_exe}" "{script_path}" --cleanup-dir "{local_dir}"'
+        if self.os_type == "Windows":
+            cmd = "& " + cmd
+        return cmd
 
     def build_prepare_upload_cmd(self, src_path: str, staging_dir: str, bucket: str | None) -> str:
         """Build a shell command that purges the bucket and stages the upload data.
@@ -1677,7 +1823,10 @@ class BenchmarkingApp:
         python_exe = sys.executable
         script_path = str(Path(__file__).absolute())
         bucket_arg = bucket if bucket is not None else ""
-        return f'"{python_exe}" "{script_path}" --prepare-upload "{src_path}" "{staging_dir}" "{bucket_arg}"'
+        cmd = f'"{python_exe}" "{script_path}" --prepare-upload "{src_path}" "{staging_dir}" "{bucket_arg}"'
+        if self.os_type == "Windows":
+            cmd = "& " + cmd
+        return cmd
 
     # -------------------- Correctness helpers --------------------
     def exec_single_upload(self, tool: str, source: str, bucket: str) -> bool:
@@ -1706,11 +1855,20 @@ class BenchmarkingApp:
             elif base == "s5cmd":
                 s5_bin = self.tools_paths['s5cmd']
                 # Create bucket and upload
-                cmd = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp "{source}" s3://{bucket}'
+                if self.os_type == "Windows":
+                    # Use '&&' for cmd.exe; ';' is not a command separator in CMD.
+                    cmd = f'"{s5_bin}" mb s3://{bucket} && "{s5_bin}" cp "{source}" s3://{bucket}'
+                else:
+                    cmd = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp "{source}" s3://{bucket}'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "rclone":
                 cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}'
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
+                return result.returncode == 0
+            elif base == "snowcopy":
+                config_path = SNOWCOPY_DIR / "config.json"
+                cmd = f'"{resolved_path}" --config "{config_path}" "{source}" lumio:{bucket}'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
         except Exception as e:
@@ -1738,6 +1896,11 @@ class BenchmarkingApp:
                 return result.returncode == 0
             elif base == "rclone":
                 cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 40'
+                result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
+                return result.returncode == 0
+            elif base == "snowcopy":
+                config_path = SNOWCOPY_DIR / "config.json"
+                cmd = f'"{resolved_path}" --config "{config_path}" lumio:{bucket} "{dest_dir}"'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base in ("snowplowJava",):
@@ -1887,7 +2050,7 @@ class BenchmarkingApp:
 
         return ok, "\n".join(report_lines) if report_lines else ""
 
-    def compare_files(self, src_file: Path, dst_file: Path):
+    def compare_files(self, src_file: Path, dst_file: Path, mtime_comparison: bool):
         """Compare two files by size and SHA-256 hash.
 
         Returns (ok: bool, report: str). Prints elapsed time similarly to directory compare.
@@ -1932,6 +2095,21 @@ class BenchmarkingApp:
             except Exception as e:
                 ok = False
                 report_lines.append(f"Error hashing {src_file.name}: {e}")
+
+        # Mtime compare (if previous comparisons match and mtime_comparison flag set)
+        if ok:
+            if mtime_comparison:
+                try:
+                    s1 = src_file.stat().st_mtime
+                except Exception:
+                    s1 = None
+                try:
+                    s2 = dst_file.stat().st_mtime
+                except Exception:
+                    s2 = None
+                if s1 != s2:
+                    ok = False
+                    report_lines.append(f"Modified time mismatch: {src_file.name} (src={s1}, dst={s2})")
 
         # Print elapsed time if timer was started
         if _cmp_start is not None:

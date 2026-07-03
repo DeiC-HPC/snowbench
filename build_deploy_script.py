@@ -36,6 +36,7 @@ This folder is a **self-contained benchmarking bundle** for comparing S3 upload 
 
 - `rclone`
 - `s5cmd`
+- `snowcopy` (your binary)
 - `snowplowGo` (your binary)
 - `snowplowRust` (your binary)
 - `snowplowJava` (your JAR)
@@ -57,11 +58,12 @@ For convenience, this bundle also contains a **root-level launcher**: `run_snowb
   cd .\\snowbench_deploy
   ```
 
-2) **Place SnowPlow tools** into `snowplow/`
+2) **Place SnowPlow and Snowcopy tools** into their respective folders
 
 - `snowplow/snowplowGo` (or `snowplowGo.exe` on Windows)
 - `snowplow/snowplowRust` (or `snowplowRust.exe` on Windows)
 - `snowplow/SnowPlow-1.0-SNAPSHOT-jar-with-dependencies.jar`
+- `snowcopy/snowcopy` (or `snowcopy.exe` on Windows)
 
 3) **Run the benchmark UI**
 
@@ -124,6 +126,7 @@ On each run, `snowbench/snowbench.py` will:
 1. **Create/ensure local folders** exist:
    - `tools/` (downloaded helper tools)
    - `snowplow/` (where you place your SnowPlow binaries/JAR)
+   - `snowcopy/` (where you place your Snowcopy binaries)
    - `reports/` (benchmark reports)
 
 2. **Ask for S3 configuration** (only on first run) and store it in `bench_config.json`.
@@ -137,6 +140,7 @@ On each run, `snowbench/snowbench.py` will:
 4. **Write tool config files** based on your S3 settings:
    - `snowplow/config.json` next to `snowplowGo` / `snowplowRust`
    - `snowplow/SnowPlow.properties` next to the Java JAR
+   - `snowcopy/config.json` next to `snowcopy`
    - `rclone.conf` in the bundle root with a Ceph S3 remote named `lumio`
    - environment variables for `s5cmd`
 
@@ -186,7 +190,7 @@ def extract_to(target_dir: Path, force: bool) -> None:
     with zipfile.ZipFile(io.BytesIO(payload_bytes), "r") as zf:
         zf.extractall(target_dir)
 
-    for d in ("snowplow", "tools", "reports"):
+    for d in ("snowplow", "snowcopy", "tools", "reports"):
         (target_dir / d).mkdir(parents=True, exist_ok=True)
 
     # Write a usage README into the root of the deployed folder.

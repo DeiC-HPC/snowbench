@@ -1686,11 +1686,20 @@ class BenchmarkingApp:
                         raw = "& " + raw
                     commands.append(raw)
                 elif base == "snowcopy":
+                    # Build one or more commands: default and/or custom parameterized variants
                     config_path = SNOWCOPY_DIR / "config.json"
-                    raw = f'"{resolved_path}" --config "{config_path}" "{effective_source}" lumio:{bucket}'
-                    if self.os_type == "Windows":
-                        raw = "& " + raw
-                    commands.append(raw)
+                    param_sets = getattr(self, 'snowcopy_param_sets', []) or []
+                    include_default = getattr(self, 'include_default_snowcopy', True)
+                    if not param_sets or include_default:
+                        raw = f'"{resolved_path}" --config "{config_path}" "{effective_source}" lumio:{bucket}'
+                        if self.os_type == "Windows":
+                            raw = "& " + raw
+                        commands.append(raw)
+                    for extra in param_sets:
+                        raw = f'"{resolved_path}" --config "{config_path}" {extra} "{effective_source}" lumio:{bucket}'
+                        if self.os_type == "Windows":
+                            raw = "& " + raw
+                        commands.append(raw)
             else:  # download
                 if base == "snowplowGo":
                     raw = f'"{resolved_path}" -d -b {bucket} "{source}"'

@@ -1,3 +1,4 @@
+import argparse
 import os
 import sys
 import json
@@ -57,7 +58,8 @@ JRE_URLS = {
 }
 
 class BenchmarkingApp:
-    def __init__(self):
+    def __init__(self, config_file: Path | None = None):
+        self.config_file = Path(config_file) if config_file else CONFIG_FILE
         self.config = {}
         self.os_type = platform.system()
         self.tools_paths = {}
@@ -81,6 +83,9 @@ class BenchmarkingApp:
         # command line for additional runs, and whether to also include the default run.
         self.snowplow_rust_param_sets: list[str] = []
         self.include_default_snowplow_rust: bool = True
+        # Customization for snowcopy: extra parameter strings and include default run
+        self.snowcopy_param_sets: list[str] = []
+        self.include_default_snowcopy: bool = True
         
         # Ensure directories exist
         TOOLS_DIR.mkdir(exist_ok=True)
@@ -89,14 +94,14 @@ class BenchmarkingApp:
         REPORTS_DIR.mkdir(exist_ok=True)
 
     def load_config(self):
-        if CONFIG_FILE.exists():
-            with open(CONFIG_FILE, 'r') as f:
+        if self.config_file.exists():
+            with open(self.config_file, 'r') as f:
                 self.config = json.load(f)
             return True
         return False
 
     def save_config(self):
-        with open(CONFIG_FILE, 'w') as f:
+        with open(self.config_file, 'w') as f:
             json.dump(self.config, f, indent=4)
 
     def prompt_config(self):
@@ -893,12 +898,15 @@ class BenchmarkingApp:
             pass
         return self.config[key]
 
-    def ensure_selected_datasets(self):
-        """Ensure that all user-selected datasets exist locally; generate missing ones.
+    def ensure_selected_datasets(self, specific_datasets: list[str] | None = None, allow_prompt: bool = True):
+        """Ensure that user-selected datasets exist locally; generate missing ones.
 
         Uses `java TestHelper.java <n>` for sets 1..4. Creates testData2_x3 by copying testData2.
         """
-        selected = self._ensure_dataset_choices(saved_only=False) or []
+        if specific_datasets is not None:
+            selected = list(specific_datasets)
+        else:
+            selected = self._ensure_dataset_choices(saved_only=not allow_prompt) or []
 
         # Helper to run TestHelper.java with a given set number
         def run_java_set(n: int) -> bool:
@@ -908,7 +916,9 @@ class BenchmarkingApp:
                 return False
             candidates = [
                 BASE_DIR / "snowbench" / "TestHelper.java",
+                BASE_DIR / "snowBench" / "TestHelper.java",
                 BASE_DIR / "TestHelper.java",
+                Path(__file__).resolve().parent / "TestHelper.java",
             ]
             test_helper_java = next((p for p in candidates if p.exists()), None)
             if not test_helper_java:
@@ -973,14 +983,18 @@ class BenchmarkingApp:
 
         # Offer interactive retries for any failures (sequential to avoid prompt clashes)
         if failures:
-            for name in failures:
-                gen = ds_map[name][1]
-                if questionary.confirm(f"Retry generation of {name}?").ask():
-                    try:
-                        gen()
-                    except Exception:
-                        # Final failure is just reported silently as before
-                        pass
+            if allow_prompt:
+                for name in failures:
+                    gen = ds_map[name][1]
+                    if questionary.confirm(f"Retry generation of {name}?").ask():
+                        try:
+                            gen()
+                        except Exception:
+                            # Final failure is just reported silently as before
+                            pass
+            else:
+                for name in failures:
+                    print(f"Warning: Failed to generate dataset '{name}'.")
 
         # Now handle testData2_x3 if selected
         if "testData2_x3" in selected:
@@ -1023,7 +1037,9 @@ class BenchmarkingApp:
         # Locate TestHelper.java under the bundle
         candidates = [
             BASE_DIR / "snowbench" / "TestHelper.java",
+            BASE_DIR / "snowBench" / "TestHelper.java",
             BASE_DIR / "TestHelper.java",
+            Path(__file__).resolve().parent / "TestHelper.java",
         ]
         test_helper_java = next((p for p in candidates if p.exists()), None)
         if not test_helper_java:
@@ -1037,123 +1053,587 @@ class BenchmarkingApp:
         except subprocess.CalledProcessError as e:
             print(f"Error generating testData3: {e}")
 
-    def run(self):
-        if not self.load_config():
-            self.prompt_config()
-        # Ensure we have a deployment-specific bucket suffix available
-        self.ensure_bucket_suffix()
-        
-        self.setup_tools()
-        # Ensure dataset selection is captured and generate selected datasets as needed
-        self._ensure_dataset_choices(saved_only=False)
+    def get_available_upload_tests(self) -> dict[str, Path]:
+        """Return a mapping of all recognized upload/correctness test names to their Path."""
+        return {
+            "s3_singleMedium": TEST_DATA_DIR / "medium" / "RandomSizeFile-10.bin",
+            "s3_testdata2": TEST_DATA_DIR,
+            "s3_testdata2_x3": TEST_DATA_DIR_X3,
+            "s3_bigfile1": TEST_DATA_DIR / "BigFile-1.bin",
+            "s3_small": TEST_DATA_DIR / "small",
+            "s3_tiny": TEST_DATA_DIR / "tiny",
+            "s3_testdata1": TEST_DATA1_DIR,
+            "s3_testdata3": TEST_DATA3_DIR,
+            "s3_testdata4": TEST_DATA4_DIR,
+        }
 
-        if not self.check_snowplow_tools(prompt_user=False):
-            # We can still proceed if the user wants to benchmark rclone/s5cmd
-            pass
+    @staticmethod
+    def dataset_for_test(test_name: str) -> str | None:
+        """Return the dataset name required for a given test name, or None."""
+        mapping = {
+            "s3_testdata1": "testData1",
+            "s3_testdata2": "testData2",
+            "s3_testdata2_x3": "testData2_x3",
+            "s3_testdata3": "testData3",
+            "s3_testdata4": "testData4",
+            "s3_singleMedium": "testData2",
+            "s3_bigfile1": "testData2",
+            "s3_small": "testData2",
+            "s3_tiny": "testData2",
+        }
+        return mapping.get(test_name)
 
-        self.configure_tools()
-        # Prepare datasets per selection (uses TestHelper.java for sets 1..4)
-        self.generate_test_data()
+    def normalize_test_name(self, name: str) -> str | None:
+        """Resolve a user-provided test name string to a canonical test key."""
+        avail = self.get_available_upload_tests()
+        clean = name.strip()
+        if clean in avail:
+            return clean
+        if f"s3_{clean}" in avail:
+            return f"s3_{clean}"
+        clean_lower = clean.lower()
+        for k in avail:
+            if clean_lower in (k.lower(), k.lower().replace("s3_", "")):
+                return k
+        return None
 
-        # Choose operation mode first
-        self.operation_mode = questionary.select(
-            "What do you want to benchmark?",
-            choices=["Upload", "Download", "Correctness"],
-            default="Upload",
-        ).ask().lower()
+    def normalize_tool_name(self, name: str) -> str | None:
+        """Resolve a user-provided tool string to a registered tool key or variant value."""
+        clean = name.strip()
+        if clean in self.tools_paths or clean in self.tool_value_to_path:
+            return clean
+        all_bases = ["rclone", "s5cmd", "snowplowGo", "snowplowRust", "snowplowJava", "snowcopy"]
+        for b in all_bases:
+            if clean.lower() == b.lower():
+                if b in self.tools_variants and self.tools_variants[b]:
+                    return self.tools_variants[b][0]["value"]
+                elif b in self.tools_paths:
+                    return b
+        for base, variants in self.tools_variants.items():
+            for v in variants:
+                if clean.lower() == v["filename"].lower() or clean.lower() == v["value"].lower():
+                    return v["value"]
+        return None
 
-        # If downloading, ask user to choose one or more buckets and target directories
-        download_target_dir = None  # kept for backward compatibility in later logic (not used now)
-        if self.operation_mode == "download":
-            # Inform the user that bucket discovery can take a moment
-            print("\nFetching buckets (this may take a few seconds)...")
-            buckets = self.list_buckets()
-            if not buckets:
-                print("No buckets detected or unable to list buckets via rclone. Please ensure credentials are correct.")
-                return
-            # Build choices with size info per bucket (sorted alphabetically)
-            choices = []
-            for b in sorted(buckets):
-                bytes_val, count_val = self.get_bucket_size(b)
-                if bytes_val is None:
-                    title = f"{b} — size: unknown"
+    def generate_reproduction_command(
+        self,
+        mode: str,
+        tools: list[str],
+        tests: list[str],
+        warmup: int,
+        runs: int,
+        staging_dir: Path | None = None,
+        timeout: int | None = None,
+        rust_param_sets: list[str] | None = None,
+        include_default_rust: bool = True,
+        snowcopy_param_sets: list[str] | None = None,
+        include_default_snowcopy: bool = True,
+        mtime_comparison: bool = False,
+    ) -> str:
+        """Generate a non-interactive CLI command string to reproduce the exact test run."""
+        parts = ["python", "run_snowbench.py", "--mode", mode]
+
+        tool_names = []
+        for t in tools:
+            if t in self.tool_value_to_path:
+                base = self.resolve_base(t)
+                variants = self.tools_variants.get(base, [])
+                matched_fn = next((v["filename"] for v in variants if v["value"] == t), None)
+                fn = self.tool_display_names.get(base, t)
+                tool_names.append(matched_fn or fn)
+            else:
+                tool_names.append(t)
+
+        if tool_names:
+            parts.append("--tools")
+            parts.extend(tool_names)
+
+        if mode in ("upload", "correctness"):
+            if tests:
+                parts.append("--tests")
+                parts.extend(tests)
+            if staging_dir:
+                parts.extend(["--staging-dir", f'"{staging_dir}"' if " " in str(staging_dir) else str(staging_dir)])
+            if mode == "correctness" and mtime_comparison:
+                parts.append("--mtime")
+        elif mode == "download":
+            buckets = []
+            for t in tests:
+                if isinstance(t, str) and t.startswith("download_"):
+                    buckets.append(t[len("download_"):])
                 else:
-                    size_str = self.human_readable_size(bytes_val)
-                    count_str = f", {count_val} objects" if isinstance(count_val, int) else ""
-                    title = f"{b} — {size_str}{count_str}"
-                # Use Choice to show title but keep raw bucket name as value
-                try:
-                    choice = questionary.Choice(title=title, value=b)  # type: ignore[attr-defined]
-                except Exception:
-                    # Fallback: plain string (value will equal title) — include raw bucket at start
-                    choice = title
-                choices.append(choice)
-            # Allow selecting multiple buckets (like multiple test datasets in upload mode)
-            answers = questionary.checkbox(
-                "Select bucket(s) to download:",
-                choices=choices,
-                validate=lambda x: True if len(x) > 0 else "You must select at least one bucket",
-            ).ask()
-            # Normalize answers if we had to fall back to plain strings
-            selected_buckets = []
-            for ans in (answers or []):
-                if isinstance(ans, str) and ' — ' in ans and ans not in buckets:
-                    ans = ans.split(' — ', 1)[0]
-                selected_buckets.append(ans)
-            # Persist the last-selected bucket for any code relying on it
-            self.selected_download_bucket = selected_buckets[-1] if selected_buckets else None
-            # Prepare per-bucket target directories (default to downloads/<bucket>)
-            self._download_targets = {}
-            for b in selected_buckets:
-                default_dir = (self.download_base_dir / b).absolute()
-                try:
-                    default_dir.mkdir(parents=True, exist_ok=True)
-                except Exception as e:
-                    print(f"Failed to create download directory '{default_dir}': {e}")
-                    return
-                self._download_targets[b] = str(default_dir)
+                    buckets.append(t)
+            if buckets:
+                parts.append("--buckets")
+                parts.extend(buckets)
 
-            # Optional: allow overriding the download target base folder (e.g., a RAM disk)
+        if mode != "correctness":
+            parts.extend(["--warmup", str(warmup)])
+            parts.extend(["--runs", str(runs)])
+
+        if timeout:
+            parts.extend(["--timeout", str(timeout)])
+
+        if rust_param_sets:
+            for p in rust_param_sets:
+                parts.extend(["--rust-params", f'"{p}"'])
+            if not include_default_rust:
+                parts.append("--no-default-rust")
+
+        if snowcopy_param_sets:
+            for p in snowcopy_param_sets:
+                parts.extend(["--snowcopy-params", f'"{p}"'])
+            if not include_default_snowcopy:
+                parts.append("--no-default-snowcopy")
+
+        return " ".join(parts)
+
+    def write_summary_report(
+        self,
+        report_dir: Path,
+        mode: str,
+        tools: list[str],
+        tests: list[str],
+        warmup: int,
+        runs: int,
+        staging_dir: Path | None = None,
+        timeout: int | None = None,
+        rust_param_sets: list[str] | None = None,
+        include_default_rust: bool = True,
+        snowcopy_param_sets: list[str] | None = None,
+        include_default_snowcopy: bool = True,
+        mtime_comparison: bool = False,
+        correctness_report: tuple[bool, str] | None = None,
+    ) -> Path:
+        """Write top-level summary.md report containing the reproduction command."""
+        repro_cmd = self.generate_reproduction_command(
+            mode=mode,
+            tools=tools,
+            tests=tests,
+            warmup=warmup,
+            runs=runs,
+            staging_dir=staging_dir,
+            timeout=timeout,
+            rust_param_sets=rust_param_sets,
+            include_default_rust=include_default_rust,
+            snowcopy_param_sets=snowcopy_param_sets,
+            include_default_snowcopy=include_default_snowcopy,
+            mtime_comparison=mtime_comparison,
+        )
+
+        bucket_display = self.get_bucket_name() if mode != "download" else "Multiple / per-test"
+        lines = [
+            "# Benchmark Run Summary",
+            "",
+            f"- **Timestamp**: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"- **Mode**: {mode.capitalize()}",
+            f"- **Target Bucket**: `{bucket_display}`",
+            f"- **Tools**: {', '.join(f'`{t}`' for t in tools)}",
+            f"- **Tests / Datasets**: {', '.join(f'`{t}`' for t in tests)}",
+        ]
+        if mode != "correctness":
+            lines.append(f"- **Warmup Runs**: {warmup}")
+            lines.append(f"- **Benchmark Runs**: {runs}")
+        if staging_dir:
+            lines.append(f"- **Upload Staging Dir**: `{staging_dir}`")
+        if timeout:
+            lines.append(f"- **Max Runtime Timeout**: {timeout}s")
+        if rust_param_sets:
+            lines.append(f"- **SnowPlow Rust Extra Params**: {', '.join(f'`{p}`' for p in rust_param_sets)} (default run: {include_default_rust})")
+        if snowcopy_param_sets:
+            lines.append(f"- **Snowcopy Extra Params**: {', '.join(f'`{p}`' for p in snowcopy_param_sets)} (default run: {include_default_snowcopy})")
+        if mode == "correctness":
+            lines.append(f"- **Modified Time Comparison**: {mtime_comparison}")
+
+        lines.extend([
+            "",
+            "## Test Artifacts",
+            "",
+        ])
+
+        if mode == "correctness":
+            if correctness_report:
+                passed, report_text = correctness_report
+                status_str = "PASSED" if passed else "FAILED"
+                lines.append(f"- **Status**: `{status_str}`")
+                if report_text:
+                    lines.extend([
+                        "",
+                        "```",
+                        report_text,
+                        "```",
+                    ])
+        else:
+            for t in tests:
+                md_file = report_dir / f"{t}.md"
+                json_file = report_dir / f"{t}.json"
+                lines.append(f"- `{t}`: Markdown (`{md_file.name}`), JSON (`{json_file.name}`)")
+
+        lines.extend([
+            "",
+            "## Reproduction Command",
+            "",
+            "To run the exact same test run in non-interactive mode:",
+            "",
+            "```bash",
+            repro_cmd,
+            "```",
+            "",
+        ])
+
+        summary_text = "\n".join(lines)
+        summary_file = report_dir / "summary.md"
+        summary_file.write_text(summary_text, encoding="utf-8")
+        return summary_file
+
+    def execute_test_run(
+        self,
+        mode: str,
+        selected_tools: list[str],
+        selected_tests: list[str],
+        tests_map: dict[str, str],
+        warmup: int,
+        runs: int,
+        mtime_comparison: bool = False,
+        run_reports_dir: Path | None = None,
+    ) -> bool:
+        """Shared execution engine for benchmarks and correctness tests."""
+        if run_reports_dir is None:
+            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            run_reports_dir = REPORTS_DIR / timestamp
+            run_reports_dir.mkdir(parents=True, exist_ok=True)
+
+        if mode == "correctness":
+            if not selected_tests:
+                print("No dataset selected for correctness test.")
+                return False
+            dataset_key = selected_tests[0]
+            source_path = tests_map.get(dataset_key)
+            if not source_path:
+                print(f"Invalid dataset selection '{dataset_key}'.")
+                return False
+            tool = selected_tools[0] if selected_tools else None
+            if not tool:
+                print("No tool selected for correctness test.")
+                return False
+
+            self.purge_bucket()
+            _bucket = self.get_bucket_name()
+            print(f"Uploading '{dataset_key}' with {tool} to bucket {_bucket}...")
             try:
-                use_custom_dl = questionary.confirm(
-                    "Use a different base folder to download to? (A subfolder per bucket will be created)",
-                    default=False,
-                ).ask()
+                import time
+                _up_start = time.perf_counter()
             except Exception:
-                use_custom_dl = False
-            if use_custom_dl:
-                base_dl = questionary.text(
-                    "Enter the base download folder path:",
-                    default=str(self.download_base_dir.absolute()),
-                ).ask()
-                if base_dl:
-                    base_path = Path(base_dl).absolute()
-                    try:
-                        base_path.mkdir(parents=True, exist_ok=True)
-                    except Exception as e:
-                        print(f"Failed to create base download folder '{base_path}': {e}")
-                        return
-                    # Set per-bucket target as a subfolder inside the chosen base
-                    for b in list(self._download_targets.keys()):
-                        target = base_path / b
-                        try:
-                            target.mkdir(parents=True, exist_ok=True)
-                        except Exception as e:
-                            print(f"Failed to create download folder '{target}': {e}")
-                            return
-                        self._download_targets[b] = str(target)
+                _up_start = None
+            if not self.exec_single_upload(tool, source_path, _bucket):
+                print("Upload failed; aborting correctness test.")
+                return False
+            if _up_start is not None:
+                try:
+                    import time
+                    _up_elapsed = time.perf_counter() - _up_start
+                    print(f"Upload completed in {_up_elapsed:.3f} seconds.")
+                except Exception:
+                    pass
 
-        # Selection of tools
+            try:
+                print("Upload completed. Waiting 2 seconds before starting download to ensure consistency...")
+                import time
+                time.sleep(2)
+            except Exception:
+                pass
+
+            download_dir = self.download_base_dir / _bucket
+            try:
+                if download_dir.exists():
+                    shutil.rmtree(download_dir)
+                download_dir.mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                print(f"Failed to prepare download dir '{download_dir}': {e}")
+                return False
+
+            print(f"Downloading from bucket {_bucket} with {tool} into '{download_dir}'...")
+            try:
+                import time
+                _dl_start = time.perf_counter()
+            except Exception:
+                _dl_start = None
+            if not self.exec_single_download(tool, _bucket, str(download_dir)):
+                print("Download failed; aborting correctness test.")
+                return False
+            if _dl_start is not None:
+                try:
+                    import time
+                    _dl_elapsed = time.perf_counter() - _dl_start
+                    print(f"Download completed in {_dl_elapsed:.3f} seconds.")
+                except Exception:
+                    pass
+
+            src_path = Path(source_path)
+            if src_path.is_file():
+                dst_file = download_dir / src_path.name
+                try:
+                    print(
+                        f"Comparing single file for correctness...\n"
+                        f"  Source:     {src_path.resolve()}\n"
+                        f"  Downloaded: {dst_file.resolve()}"
+                    )
+                except Exception:
+                    print(
+                        "Comparing single file for correctness...\n"
+                        f"  Source:     {src_path}\n"
+                        f"  Downloaded: {dst_file}"
+                    )
+                ok, report = self.compare_files(src_path, dst_file, mtime_comparison)
+            else:
+                src_compare_dir = src_path
+                try:
+                    print(
+                        f"Comparing directories for correctness...\n"
+                        f"  Source:     {src_compare_dir.resolve()}\n"
+                        f"  Downloaded: {download_dir.resolve()}"
+                    )
+                except Exception:
+                    print(
+                        "Comparing directories for correctness...\n"
+                        f"  Source:     {src_compare_dir}\n"
+                        f"  Downloaded: {download_dir}"
+                    )
+                ok, report = self.compare_directories(src_compare_dir, download_dir)
+
+            if ok:
+                if mtime_comparison:
+                    print("Correctness OK: Downloaded content matches the source exactly (structure, file contents and modified time).")
+                else:
+                    print("Correctness OK: Downloaded content matches the source exactly (structure and file contents).")
+            else:
+                print("Correctness FAILED: Differences detected.")
+                print(report)
+
+            self.write_summary_report(
+                run_reports_dir,
+                mode="correctness",
+                tools=selected_tools,
+                tests=selected_tests,
+                warmup=0,
+                runs=0,
+                staging_dir=None,
+                timeout=None,
+                rust_param_sets=[],
+                include_default_rust=True,
+                snowcopy_param_sets=[],
+                include_default_snowcopy=True,
+                mtime_comparison=mtime_comparison,
+                correctness_report=(ok, report),
+            )
+            print(f"\nCorrectness test completed. Report written to {run_reports_dir.absolute()}")
+            return ok
+
+        else:
+            all_successful = True
+            for test_name in selected_tests:
+                source_path = tests_map[test_name]
+                if mode == "upload":
+                    self.purge_bucket()
+                if mode == "download":
+                    if isinstance(test_name, str) and test_name.startswith("download_"):
+                        per_test_bucket = test_name[len("download_") :]
+                    else:
+                        per_test_bucket = self.selected_download_bucket
+                else:
+                    per_test_bucket = self.get_bucket_name()
+
+                if not self.run_benchmark(
+                    test_name,
+                    source_path,
+                    selected_tools,
+                    warmup,
+                    runs,
+                    run_reports_dir,
+                    mode,
+                    bucket=per_test_bucket,
+                ):
+                    all_successful = False
+
+            self.write_summary_report(
+                run_reports_dir,
+                mode=mode,
+                tools=selected_tools,
+                tests=selected_tests,
+                warmup=warmup,
+                runs=runs,
+                staging_dir=self.upload_staging_dir,
+                timeout=self.max_runtime_seconds,
+                rust_param_sets=self.snowplow_rust_param_sets,
+                include_default_rust=self.include_default_snowplow_rust,
+                snowcopy_param_sets=getattr(self, "snowcopy_param_sets", []),
+                include_default_snowcopy=getattr(self, "include_default_snowcopy", True),
+                mtime_comparison=False,
+            )
+
+            if all_successful:
+                print(f"\nBenchmarks completed. Reports are available in {run_reports_dir.absolute()}")
+            else:
+                print(f"\nBenchmarks finished with errors. Some reports might be missing in {run_reports_dir.absolute()}")
+            return all_successful
+
+    def run_interactive(self, parsed_args: argparse.Namespace) -> int:
+        """Run the interactive questionnaire workflow, prompting only for missing parameters."""
+        if parsed_args.config_file:
+            self.config_file = Path(parsed_args.config_file)
+        if not self.load_config():
+            # Apply S3 CLI overrides before prompting or validating
+            if parsed_args.s3_access_key:
+                self.config['s3_access_key'] = parsed_args.s3_access_key
+            if parsed_args.s3_secret_key:
+                self.config['s3_secret_key'] = parsed_args.s3_secret_key
+            if parsed_args.s3_url:
+                self.config['s3_url'] = parsed_args.s3_url
+            if parsed_args.s3_region:
+                self.config['s3_region'] = parsed_args.s3_region
+            if parsed_args.bucket_suffix:
+                self.config['bucket_suffix'] = parsed_args.bucket_suffix.strip().lower()
+
+            if not (self.config.get('s3_access_key') and self.config.get('s3_secret_key') and self.config.get('s3_url')):
+                self.prompt_config()
+        else:
+            if parsed_args.s3_access_key:
+                self.config['s3_access_key'] = parsed_args.s3_access_key
+            if parsed_args.s3_secret_key:
+                self.config['s3_secret_key'] = parsed_args.s3_secret_key
+            if parsed_args.s3_url:
+                self.config['s3_url'] = parsed_args.s3_url
+            if parsed_args.s3_region:
+                self.config['s3_region'] = parsed_args.s3_region
+            if parsed_args.bucket_suffix:
+                self.config['bucket_suffix'] = parsed_args.bucket_suffix.strip().lower()
+
+        self.ensure_bucket_suffix()
+        self.setup_tools()
+        self.check_snowplow_tools(prompt_user=False)
+        self.configure_tools()
+        # Generate any pre-configured / selected datasets if defined
+        if self.config.get("datasets_selected"):
+            try:
+                self.ensure_selected_datasets(specific_datasets=self.config.get("datasets_selected"), allow_prompt=False)
+            except Exception as e:
+                print(f"Warning: Failed to ensure configured datasets: {e}")
+
+        # Mode selection
+        if parsed_args.mode:
+            self.operation_mode = parsed_args.mode.lower()
+        else:
+            self.operation_mode = questionary.select(
+                "What do you want to benchmark?",
+                choices=["Upload", "Download", "Correctness"],
+                default="Upload",
+            ).ask().lower()
+
+        tests_map = {}
         if self.operation_mode == "download":
-            # For download, allow tools that support download
+            if parsed_args.buckets:
+                raw_buckets = []
+                for b in parsed_args.buckets:
+                    raw_buckets.extend([x.strip() for x in b.split(",") if x.strip()])
+                selected_buckets = raw_buckets
+            else:
+                print("\nFetching buckets (this may take a few seconds)...")
+                buckets = self.list_buckets()
+                if not buckets:
+                    print("No buckets detected or unable to list buckets via rclone. Please ensure credentials are correct.")
+                    return 1
+                choices = []
+                for b in sorted(buckets):
+                    bytes_val, count_val = self.get_bucket_size(b)
+                    if bytes_val is None:
+                        title = f"{b} — size: unknown"
+                    else:
+                        size_str = self.human_readable_size(bytes_val)
+                        count_str = f", {count_val} objects" if isinstance(count_val, int) else ""
+                        title = f"{b} — {size_str}{count_str}"
+                    try:
+                        choice = questionary.Choice(title=title, value=b)
+                    except Exception:
+                        choice = title
+                    choices.append(choice)
+                answers = questionary.checkbox(
+                    "Select bucket(s) to download:",
+                    choices=choices,
+                    validate=lambda x: True if len(x) > 0 else "You must select at least one bucket",
+                ).ask()
+                selected_buckets = []
+                for ans in (answers or []):
+                    if isinstance(ans, str) and ' — ' in ans and ans not in buckets:
+                        ans = ans.split(' — ', 1)[0]
+                    selected_buckets.append(ans)
+
+            self.selected_download_bucket = selected_buckets[-1] if selected_buckets else None
+            self._download_targets = {}
+
+            if parsed_args.download_dir:
+                base_dl = Path(parsed_args.download_dir).resolve()
+                try:
+                    base_dl.mkdir(parents=True, exist_ok=True)
+                except Exception as e:
+                    print(f"Failed to create base download folder '{base_dl}': {e}")
+                    return 1
+                for b in selected_buckets:
+                    target = base_dl / b
+                    try:
+                        target.mkdir(parents=True, exist_ok=True)
+                    except Exception as e:
+                        print(f"Failed to create download folder '{target}': {e}")
+                        return 1
+                    self._download_targets[b] = str(target)
+                    tests_map[f"download_{b}"] = str(target)
+            else:
+                for b in selected_buckets:
+                    default_dir = (self.download_base_dir / b).absolute()
+                    try:
+                        default_dir.mkdir(parents=True, exist_ok=True)
+                    except Exception as e:
+                        print(f"Failed to create download directory '{default_dir}': {e}")
+                        return 1
+                    self._download_targets[b] = str(default_dir)
+                    tests_map[f"download_{b}"] = str(default_dir)
+
+                try:
+                    use_custom_dl = questionary.confirm(
+                        "Use a different base folder to download to? (A subfolder per bucket will be created)",
+                        default=False,
+                    ).ask()
+                except Exception:
+                    use_custom_dl = False
+                if use_custom_dl:
+                    base_dl = questionary.text(
+                        "Enter the base download folder path:",
+                        default=str(self.download_base_dir.absolute()),
+                    ).ask()
+                    if base_dl:
+                        base_path = Path(base_dl).absolute()
+                        try:
+                            base_path.mkdir(parents=True, exist_ok=True)
+                        except Exception as e:
+                            print(f"Failed to create base download folder '{base_path}': {e}")
+                            return 1
+                        for b in list(self._download_targets.keys()):
+                            target = base_path / b
+                            try:
+                                target.mkdir(parents=True, exist_ok=True)
+                            except Exception as e:
+                                print(f"Failed to create download folder '{target}': {e}")
+                                return 1
+                            self._download_targets[b] = str(target)
+                            tests_map[f"download_{b}"] = str(target)
+
+            selected_tests = list(tests_map.keys())
+
+        # Available tools per mode
+        if self.operation_mode == "download":
             available_tools = ["rclone", "s5cmd"]
-            if "snowplowGo" in self.tools_paths:
-                available_tools.append("snowplowGo")
-            if "snowplowRust" in self.tools_paths:
-                available_tools.append("snowplowRust")
-            if "snowcopy" in self.tools_paths:
-                available_tools.append("snowcopy")
-            # Explicitly do NOT add snowplowJava here
+            if "snowplowGo" in self.tools_paths: available_tools.append("snowplowGo")
+            if "snowplowRust" in self.tools_paths: available_tools.append("snowplowRust")
+            if "snowcopy" in self.tools_paths: available_tools.append("snowcopy")
         elif self.operation_mode == "upload":
             available_tools = ["rclone", "s5cmd"]
             if "snowplowGo" in self.tools_paths: available_tools.append("snowplowGo")
@@ -1161,29 +1641,11 @@ class BenchmarkingApp:
             if "snowplowJava" in self.tools_paths: available_tools.append("snowplowJava")
             if "snowcopy" in self.tools_paths: available_tools.append("snowcopy")
         else:
-            # correctness mode: allow tools that can participate in correctness checks
-            # Include snowplowGo and snowplowRust (Java still excluded for now)
             available_tools = ["rclone", "s5cmd"]
-            if "snowplowGo" in self.tools_paths:
-                available_tools.append("snowplowGo")
-            if "snowplowRust" in self.tools_paths:
-                available_tools.append("snowplowRust")
-            if "snowcopy" in self.tools_paths:
-                available_tools.append("snowcopy")
+            if "snowplowGo" in self.tools_paths: available_tools.append("snowplowGo")
+            if "snowplowRust" in self.tools_paths: available_tools.append("snowplowRust")
+            if "snowcopy" in self.tools_paths: available_tools.append("snowcopy")
 
-        def _tool_choice_items(keys):
-            items = []
-            for k in keys:
-                label = k
-                if k in self.tool_display_names:
-                    label = f"{k} — {self.tool_display_names[k]}"
-                try:
-                    items.append(questionary.Choice(title=label, value=k))  # type: ignore[attr-defined]
-                except Exception:
-                    items.append(label)
-            return items
-
-        # Expand SnowPlow base tools into per-variant choices
         def _expand_variants(keys):
             items = []
             for k in keys:
@@ -1191,244 +1653,256 @@ class BenchmarkingApp:
                     for v in self.tools_variants[k]:
                         title = f"{k} — {v['filename']}"
                         try:
-                            items.append(questionary.Choice(title=title, value=v["value"]))  # type: ignore[attr-defined]
+                            items.append(questionary.Choice(title=title, value=v["value"]))
                         except Exception:
                             items.append(title)
                 else:
-                    # Non-SnowPlow tools (rclone, s5cmd) remain as base keys
                     title = k
                     try:
-                        items.append(questionary.Choice(title=title, value=k))  # type: ignore[attr-defined]
+                        items.append(questionary.Choice(title=title, value=k))
                     except Exception:
                         items.append(title)
             return items
 
-        if self.operation_mode == "correctness":
-            selected_tool = questionary.select(
-                "Select a tool for the correctness test:",
-                choices=_expand_variants(available_tools),
-            ).ask()
-            selected_tools = [selected_tool] if selected_tool else []
+        if parsed_args.tools:
+            raw_tools = []
+            for t in parsed_args.tools:
+                raw_tools.extend([x.strip() for x in t.split(",") if x.strip()])
+            selected_tools = []
+            for t in raw_tools:
+                norm = self.normalize_tool_name(t)
+                if not norm:
+                    print(f"Error: Tool '{t}' not found. Available tools: {list(self.tools_paths.keys())}")
+                    return 1
+                selected_tools.append(norm)
         else:
-            selected_tools = questionary.checkbox(
-                "Select tools to benchmark:",
-                choices=_expand_variants(available_tools),
-                validate=lambda x: True if len(x) > 0 else "You must select at least one tool"
-            ).ask()
-
-        # If snowplowRust or snowcopy is among selections, optionally allow the user to define
-        # additional parameterized runs (e.g., "-r 40") that will be executed as
-        # separate hyperfine commands alongside the default one.
-        try:
-            bases = [getattr(self, 'resolve_base', lambda x: x)(t) for t in (selected_tools or [])]
-            
-            # Handle snowplowRust
-            if any(b == 'snowplowRust' for b in bases):
-                want_params = questionary.confirm(
-                    "Add one or more extra parameter sets for snowplowRust?",
-                    default=False,
-                ).ask()
-                # Reset any previous session's choices
-                self.snowplow_rust_param_sets = []
-                self.include_default_snowplow_rust = True
-                if want_params:
-                    while True:
-                        p = questionary.text(
-                            "Enter extra parameters for snowplowRust (exclude -b and path):",
-                            default="",
-                        ).ask()
-                        if p and str(p).strip():
-                            self.snowplow_rust_param_sets.append(str(p).strip())
-                        add_more = questionary.confirm(
-                            "Add another parameter set for snowplowRust?",
-                            default=False,
-                        ).ask()
-                        if not add_more:
-                            break
-                    if self.snowplow_rust_param_sets:
-                        self.include_default_snowplow_rust = questionary.confirm(
-                            "Also include the default snowplowRust run without extra parameters?",
-                            default=True,
-                        ).ask()
-            
-            # Handle snowcopy
-            if any(b == 'snowcopy' for b in bases):
-                want_params = questionary.confirm(
-                    "Add one or more extra parameter sets for snowcopy?",
-                    default=False,
-                ).ask()
-                # Reset any previous session's choices
-                self.snowcopy_param_sets = []
-                self.include_default_snowcopy = True
-                if want_params:
-                    while True:
-                        p = questionary.text(
-                            "Enter extra parameters for snowcopy (exclude --config and paths):",
-                            default="",
-                        ).ask()
-                        if p and str(p).strip():
-                            self.snowcopy_param_sets.append(str(p).strip())
-                        add_more = questionary.confirm(
-                            "Add another parameter set for snowcopy?",
-                            default=False,
-                        ).ask()
-                        if not add_more:
-                            break
-                    if self.snowcopy_param_sets:
-                        self.include_default_snowcopy = questionary.confirm(
-                            "Also include the default snowcopy run without extra parameters?",
-                            default=True,
-                        ).ask()
-        except Exception:
-            # If interactive prompts fail (e.g., non-TTY), fall back to defaults
-            pass
-
-        # Selection of tests depends on operation mode
-        if self.operation_mode in ("upload", "correctness"):
-            tests = {
-                "s3_singleMedium": str(TEST_DATA_DIR / "medium" / "RandomSizeFile-10.bin"),
-                "s3_testdata2": str(TEST_DATA_DIR),
-                "s3_testdata2_x3": str(TEST_DATA_DIR_X3),
-                "s3_bigfile1": str(TEST_DATA_DIR / "BigFile-1.bin"),
-                "s3_small": str(TEST_DATA_DIR / "small"),
-                "s3_tiny": str(TEST_DATA_DIR / "tiny")
-            }
-            # If optional testData3 has been generated, make it available as an upload dataset
-            try:
-                if TEST_DATA3_DIR.exists() and any(TEST_DATA3_DIR.iterdir()):
-                    tests["s3_testdata3"] = str(TEST_DATA3_DIR)
-            except Exception:
-                # If checking the directory fails for any reason, just skip adding it
-                pass
-            # If optional testData1 has been generated, make it available as an upload dataset
-            try:
-                if TEST_DATA1_DIR.exists() and any(TEST_DATA1_DIR.iterdir()):
-                    tests["s3_testdata1"] = str(TEST_DATA1_DIR)
-            except Exception:
-                pass
-            # If optional testData4 has been generated, make it available as an upload dataset
-            try:
-                if TEST_DATA4_DIR.exists() and any(TEST_DATA4_DIR.iterdir()):
-                    tests["s3_testdata4"] = str(TEST_DATA4_DIR)
-            except Exception:
-                pass
-            # Known (static) stats for each upload testset to avoid recomputing every run
-            # Values are derived from prior measurements (du -sh / find) and used for display only.
-            precomputed_stats = {
-                # key: (file_count, human_size)
-                "s3_singleMedium": (1, "220 MB"),
-                "s3_testdata2": (2106, "67 GB"),
-                "s3_testdata2_x3": (6318, "200 GB"),
-                "s3_bigfile1": (1, "9.8 GB"),
-                "s3_small": (1000, "5.6 GB"),
-                "s3_tiny": (1000, "52 MB"),
-                "s3_testdata3": (50000, "2.4 GB"),
-                # Approximate stats based on TestHelper.java generators
-                "s3_testdata1": (1201, "16.7 GB"),
-                "s3_testdata4": (1, "100 GB"),
-            }
-
-            # Build checkbox choices with file counts and sizes in the title (sorted alphabetically by dataset key)
-            upload_choices = []
-            for key in sorted(tests.keys()):
-                path_str = tests[key]
-                if key in precomputed_stats:
-                    file_count, size_hr = precomputed_stats[key]
-                    file_word = "file" if file_count == 1 else "files"
-                    title = f"{key} — {file_count} {file_word}, {size_hr}"
-                else:
-                    # Fallback: compute on the fly if not in precomputed list
-                    total_bytes, file_count = self.get_local_path_stats(path_str)
-                    if total_bytes is None or file_count is None:
-                        title = f"{key} — stats unavailable"
-                    else:
-                        size_hr = self.human_readable_size(total_bytes)
-                        # Use singular/plural appropriately
-                        file_word = "file" if file_count == 1 else "files"
-                        title = f"{key} — {file_count} {file_word}, {size_hr}"
-                try:
-                    # Prefer rich Choice objects when available
-                    choice = questionary.Choice(title=title, value=key)
-                except Exception:
-                    # Fallback to plain string
-                    choice = title
-                upload_choices.append(choice)
-
             if self.operation_mode == "correctness":
-                # Single dataset for correctness
-                answer = questionary.select(
-                    "Select a dataset to verify:",
-                    choices=upload_choices,
+                selected_tool = questionary.select(
+                    "Select a tool for the correctness test:",
+                    choices=_expand_variants(available_tools),
                 ).ask()
-                if answer and isinstance(answer, str) and " — " in answer and answer not in tests:
-                    answer = answer.split(" — ", 1)[0]
-                selected_tests = [answer] if answer else []
+                selected_tools = [selected_tool] if selected_tool else []
             else:
-                answer = questionary.checkbox(
-                    "Select tests to run:",
-                    choices=upload_choices,
-                    validate=lambda x: True if len(x) > 0 else "You must select at least one test"
+                selected_tools = questionary.checkbox(
+                    "Select tools to benchmark:",
+                    choices=_expand_variants(available_tools),
+                    validate=lambda x: True if len(x) > 0 else "You must select at least one tool"
                 ).ask()
-                # If rich Choice was used, answer is a list of raw keys. If fallback to strings, parse before ' — '.
-                selected_tests = []
-                for item in (answer or []):
-                    if isinstance(item, str) and " — " in item and item not in tests:
-                        item = item.split(" — ", 1)[0]
-                    selected_tests.append(item)
 
-            # Optional: choose a different folder to upload from (staging). We will copy the dataset
-            # into this folder before each run and clean it up after the test completes.
-            if self.operation_mode == "upload":
+        if self.operation_mode == "correctness" and len(selected_tools) > 1:
+            selected_tools = [selected_tools[0]]
+
+        # Parameter sets for rust / snowcopy
+        bases = [self.resolve_base(t) for t in (selected_tools or [])]
+        if any(b == 'snowplowRust' for b in bases):
+            if parsed_args.rust_params is not None or parsed_args.include_default_rust is not None:
+                self.snowplow_rust_param_sets = parsed_args.rust_params or []
+                self.include_default_snowplow_rust = True if parsed_args.include_default_rust is None else parsed_args.include_default_rust
+            else:
                 try:
-                    use_stage = questionary.confirm(
-                        "Use a different folder to upload from (staging)?",
+                    want_params = questionary.confirm(
+                        "Add one or more extra parameter sets for snowplowRust?",
                         default=False,
                     ).ask()
+                    self.snowplow_rust_param_sets = []
+                    self.include_default_snowplow_rust = True
+                    if want_params:
+                        while True:
+                            p = questionary.text(
+                                "Enter extra parameters for snowplowRust (exclude -b and path):",
+                                default="",
+                            ).ask()
+                            if p and str(p).strip():
+                                self.snowplow_rust_param_sets.append(str(p).strip())
+                            add_more = questionary.confirm(
+                                "Add another parameter set for snowplowRust?",
+                                default=False,
+                            ).ask()
+                            if not add_more:
+                                break
+                        if self.snowplow_rust_param_sets:
+                            self.include_default_snowplow_rust = questionary.confirm(
+                                "Also include the default snowplowRust run without extra parameters?",
+                                default=True,
+                            ).ask()
                 except Exception:
-                    use_stage = False
-                if use_stage:
-                    # Suggest /dev/shm on Linux (tmpfs) as a fast RAM-backed staging area if available.
-                    try:
-                        linux_shm = Path("/dev/shm")
-                        if getattr(self, "os_type", platform.system()) == "Linux" and linux_shm.exists():
-                            # Default to a dedicated subfolder under /dev/shm for staging
-                            default_stage = str(linux_shm / "staging")
-                        else:
-                            default_stage = str((BASE_DIR / "upload_staging").absolute())
-                    except Exception:
-                        default_stage = str((BASE_DIR / "upload_staging").absolute())
+                    self.snowplow_rust_param_sets = []
+                    self.include_default_snowplow_rust = True
 
-                    stage_path_in = questionary.text(
-                        "Enter the staging upload folder path (e.g., a RAM disk directory):",
-                        default=default_stage,
+        if any(b == 'snowcopy' for b in bases):
+            if parsed_args.snowcopy_params is not None or parsed_args.include_default_snowcopy is not None:
+                self.snowcopy_param_sets = parsed_args.snowcopy_params or []
+                self.include_default_snowcopy = True if parsed_args.include_default_snowcopy is None else parsed_args.include_default_snowcopy
+            else:
+                try:
+                    want_params = questionary.confirm(
+                        "Add one or more extra parameter sets for snowcopy?",
+                        default=False,
                     ).ask()
-                    if stage_path_in:
-                        stage_path = Path(stage_path_in).absolute()
+                    self.snowcopy_param_sets = []
+                    self.include_default_snowcopy = True
+                    if want_params:
+                        while True:
+                            p = questionary.text(
+                                "Enter extra parameters for snowcopy (exclude --config and paths):",
+                                default="",
+                            ).ask()
+                            if p and str(p).strip():
+                                self.snowcopy_param_sets.append(str(p).strip())
+                            add_more = questionary.confirm(
+                                "Add another parameter set for snowcopy?",
+                                default=False,
+                            ).ask()
+                            if not add_more:
+                                break
+                        if self.snowcopy_param_sets:
+                            self.include_default_snowcopy = questionary.confirm(
+                                "Also include the default snowcopy run without extra parameters?",
+                                default=True,
+                            ).ask()
+                except Exception:
+                    self.snowcopy_param_sets = []
+                    self.include_default_snowcopy = True
+
+        # Selection of tests for upload/correctness
+        mtime_comparison = False
+        if self.operation_mode in ("upload", "correctness"):
+            all_known = self.get_available_upload_tests()
+            if parsed_args.tests:
+                raw_tests = []
+                for t in parsed_args.tests:
+                    raw_tests.extend([x.strip() for x in t.split(",") if x.strip()])
+                selected_tests = []
+                needed_datasets = []
+                for t in raw_tests:
+                    norm = self.normalize_test_name(t)
+                    if not norm:
+                        print(f"Error: Test '{t}' not recognized. Available tests: {list(all_known.keys())}")
+                        return 1
+                    selected_tests.append(norm)
+                    ds = self.dataset_for_test(norm)
+                    if ds and ds not in needed_datasets:
+                        needed_datasets.append(ds)
+                self.ensure_selected_datasets(specific_datasets=needed_datasets, allow_prompt=False)
+                if self.operation_mode == "correctness" and len(selected_tests) > 1:
+                    selected_tests = [selected_tests[0]]
+                tests_map = {k: str(all_known[k]) for k in selected_tests if k in all_known}
+            else:
+                tests = {k: str(p) for k, p in all_known.items()}
+
+                precomputed_stats = {
+                    "s3_singleMedium": (1, "220 MB"),
+                    "s3_testdata2": (2106, "67 GB"),
+                    "s3_testdata2_x3": (6318, "200 GB"),
+                    "s3_bigfile1": (1, "9.8 GB"),
+                    "s3_small": (1000, "5.6 GB"),
+                    "s3_tiny": (1000, "52 MB"),
+                    "s3_testdata3": (50000, "2.4 GB"),
+                    "s3_testdata1": (1201, "16.7 GB"),
+                    "s3_testdata4": (1, "100 GB"),
+                }
+                upload_choices = []
+                for key in sorted(tests.keys()):
+                    path_str = tests[key]
+                    if key in precomputed_stats:
+                        file_count, size_hr = precomputed_stats[key]
+                        file_word = "file" if file_count == 1 else "files"
+                        title = f"{key} — {file_count} {file_word}, {size_hr}"
+                    else:
+                        total_bytes, file_count = self.get_local_path_stats(path_str)
+                        if total_bytes is None or file_count is None:
+                            title = f"{key} — stats unavailable"
+                        else:
+                            size_hr = self.human_readable_size(total_bytes)
+                            file_word = "file" if file_count == 1 else "files"
+                            title = f"{key} — {file_count} {file_word}, {size_hr}"
+                    try:
+                        choice = questionary.Choice(title=title, value=key)
+                    except Exception:
+                        choice = title
+                    upload_choices.append(choice)
+
+                if self.operation_mode == "correctness":
+                    answer = questionary.select(
+                        "Select a dataset to verify:",
+                        choices=upload_choices,
+                    ).ask()
+                    if answer and isinstance(answer, str) and " — " in answer and answer not in tests:
+                        answer = answer.split(" — ", 1)[0]
+                    selected_tests = [answer] if answer else []
+                else:
+                    answer = questionary.checkbox(
+                        "Select tests to run:",
+                        choices=upload_choices,
+                        validate=lambda x: True if len(x) > 0 else "You must select at least one test"
+                    ).ask()
+                    selected_tests = []
+                    for item in (answer or []):
+                        if isinstance(item, str) and " — " in item and item not in tests:
+                            item = item.split(" — ", 1)[0]
+                        selected_tests.append(item)
+
+                needed_datasets = []
+                for t in selected_tests:
+                    ds = self.dataset_for_test(t)
+                    if ds and ds not in needed_datasets:
+                        needed_datasets.append(ds)
+                self.ensure_selected_datasets(specific_datasets=needed_datasets, allow_prompt=False)
+
+                tests_map = {k: str(all_known[k]) for k in selected_tests if k in all_known}
+
+            if self.operation_mode == "upload":
+                if parsed_args.staging_dir:
+                    self.upload_staging_dir = Path(parsed_args.staging_dir).resolve()
+                    try:
+                        self.upload_staging_dir.mkdir(parents=True, exist_ok=True)
+                    except Exception as e:
+                        print(f"Error creating staging directory '{self.upload_staging_dir}': {e}")
+                        return 1
+                else:
+                    try:
+                        use_stage = questionary.confirm(
+                            "Use a different folder to upload from (staging)?",
+                            default=False,
+                        ).ask()
+                    except Exception:
+                        use_stage = False
+                    if use_stage:
                         try:
-                            stage_path.mkdir(parents=True, exist_ok=True)
-                        except Exception as e:
-                            print(f"Failed to create staging folder '{stage_path}': {e}")
-                            return
-                        self.upload_staging_dir = stage_path
-        else:
-            # For download mode, benchmark downloading the selected buckets into their default directories
-            tests = {}
-            for b, target_dir in getattr(self, "_download_targets", {}).items():
-                tests[f"download_{b}"] = target_dir
-            # Run all chosen download tests (one per selected bucket)
-            selected_tests = list(tests.keys())
+                            linux_shm = Path("/dev/shm")
+                            if getattr(self, "os_type", platform.system()) == "Linux" and linux_shm.exists():
+                                default_stage = str(linux_shm / "staging")
+                            else:
+                                default_stage = str((BASE_DIR / "upload_staging").absolute())
+                        except Exception:
+                            default_stage = str((BASE_DIR / "upload_staging").absolute())
+                        stage_path_in = questionary.text(
+                            "Enter the staging upload folder path (e.g., a RAM disk directory):",
+                            default=default_stage,
+                        ).ask()
+                        if stage_path_in:
+                            stage_path = Path(stage_path_in).absolute()
+                            try:
+                                stage_path.mkdir(parents=True, exist_ok=True)
+                            except Exception as e:
+                                print(f"Failed to create staging folder '{stage_path}': {e}")
+                                return 1
+                            self.upload_staging_dir = stage_path
 
         if self.operation_mode == "correctness":
-            mtime_comparison = questionary.confirm(
-                "Also include modified time comparisons for correctness test?",
-                default=False,
-            ).ask()
+            if parsed_args.mtime is not None:
+                mtime_comparison = bool(parsed_args.mtime)
+            else:
+                mtime_comparison = questionary.confirm(
+                    "Also include modified time comparisons for correctness test?",
+                    default=False,
+                ).ask()
 
-        # Optional per-program timeout (Linux only) — not offered in correctness mode
         if self.os_type == "Linux":
             if self.operation_mode == "correctness":
-                # Ensure no timeout is applied during correctness testing
                 self.max_runtime_seconds = None
+            elif parsed_args.timeout is not None:
+                self.max_runtime_seconds = parsed_args.timeout
             else:
                 wants_timeout = questionary.confirm(
                     "Do you want to set a maximum runtime per program?",
@@ -1446,179 +1920,228 @@ class BenchmarkingApp:
                     self.max_runtime_seconds = t_val if t_val > 0 else None
                 else:
                     self.max_runtime_seconds = None
+        else:
+            self.max_runtime_seconds = parsed_args.timeout
 
         if self.operation_mode != "correctness":
-            warmup = int(questionary.text("Warmup runs:", default="3").ask())
-            runs = int(questionary.text("Benchmark runs:", default="10").ask())
+            if parsed_args.warmup is not None:
+                warmup = parsed_args.warmup
+            else:
+                warmup = int(questionary.text("Warmup runs:", default="3").ask())
+
+            if parsed_args.runs is not None:
+                runs = parsed_args.runs
+            else:
+                runs = int(questionary.text("Benchmark runs:", default="10").ask())
         else:
-            warmup = runs = 0  # not used
+            warmup = runs = 0
 
-        # Logical folder structure for reports
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        run_reports_dir = REPORTS_DIR / timestamp
-        run_reports_dir.mkdir(parents=True, exist_ok=True)
+        ok = self.execute_test_run(
+            mode=self.operation_mode,
+            selected_tools=selected_tools,
+            selected_tests=selected_tests,
+            tests_map=tests_map,
+            warmup=warmup,
+            runs=runs,
+            mtime_comparison=mtime_comparison,
+        )
+        return 0 if ok else 1
 
-        if self.operation_mode == "correctness":
-            # Execute correctness check for the single selected dataset and tool
-            if not selected_tests:
-                print("No dataset selected for correctness test.")
-                return
-            dataset_key = selected_tests[0]
-            source_path = tests.get(dataset_key)
-            if not source_path:
-                print("Invalid dataset selection.")
-                return
-            tool = selected_tools[0] if selected_tools else None
-            if not tool:
-                print("No tool selected for correctness test.")
-                return
+    def run_non_interactive(self, parsed_args: argparse.Namespace) -> int:
+        """Run the benchmarking suite non-interactively using CLI arguments."""
+        if parsed_args.config_file:
+            self.config_file = Path(parsed_args.config_file)
+        self.load_config()
 
-            # Prepare bucket
-            self.purge_bucket()
+        # Apply S3 CLI overrides
+        if parsed_args.s3_access_key:
+            self.config['s3_access_key'] = parsed_args.s3_access_key
+        if parsed_args.s3_secret_key:
+            self.config['s3_secret_key'] = parsed_args.s3_secret_key
+        if parsed_args.s3_url:
+            self.config['s3_url'] = parsed_args.s3_url
+        if parsed_args.s3_region:
+            self.config['s3_region'] = parsed_args.s3_region
+        if parsed_args.bucket_suffix:
+            self.config['bucket_suffix'] = parsed_args.bucket_suffix.strip().lower()
 
-            # Upload
-            _bucket = self.get_bucket_name()
-            print(f"Uploading '{dataset_key}' with {tool} to bucket {_bucket}...")
-            # Time the upload step
+        # Validate S3 config
+        if not (self.config.get('s3_access_key') and self.config.get('s3_secret_key') and self.config.get('s3_url')):
+            print("Error: S3 configuration missing. Please provide S3 credentials via bench_config.json or CLI options (--s3-access-key, --s3-secret-key, --s3-url).")
+            return 1
+
+        if not self.config.get('bucket_suffix'):
+            import secrets
+            self.config['bucket_suffix'] = secrets.token_hex(3)
             try:
-                import time
-                _up_start = time.perf_counter()
-            except Exception:
-                _up_start = None
-            if not self.exec_single_upload(tool, source_path, _bucket):
-                print("Upload failed; aborting correctness test.")
-                return
-            # Print upload elapsed time
-            if _up_start is not None:
-                try:
-                    import time
-                    _up_elapsed = time.perf_counter() - _up_start
-                    print(f"Upload completed in {_up_elapsed:.3f} seconds.")
-                except Exception:
-                    pass
-
-            # Brief pause to ensure object store consistency before starting download
-            try:
-                print("Upload completed. Waiting 2 seconds before starting download to ensure consistency...")
-                import time
-                time.sleep(2)
+                self.save_config()
             except Exception:
                 pass
 
-            # Download into the standard downloads folder (same convention as Download mode)
-            download_dir = self.download_base_dir / _bucket
-            try:
-                # Ensure a clean destination to avoid stale files affecting the comparison
-                if download_dir.exists():
-                    shutil.rmtree(download_dir)
-                download_dir.mkdir(parents=True, exist_ok=True)
-            except Exception as e:
-                print(f"Failed to prepare download dir '{download_dir}': {e}")
-                return
+        self.setup_tools()
+        self.check_snowplow_tools(prompt_user=False)
+        self.configure_tools()
 
-            print(f"Downloading from bucket {_bucket} with {tool} into '{download_dir}'...")
-            # Time the download step
-            try:
-                import time
-                _dl_start = time.perf_counter()
-            except Exception:
-                _dl_start = None
-            if not self.exec_single_download(tool, _bucket, str(download_dir)):
-                print("Download failed; aborting correctness test.")
-                return
-            # Print download elapsed time
-            if _dl_start is not None:
-                try:
-                    import time
-                    _dl_elapsed = time.perf_counter() - _dl_start
-                    print(f"Download completed in {_dl_elapsed:.3f} seconds.")
-                except Exception:
-                    pass
+        # Mode
+        self.operation_mode = parsed_args.mode or ("download" if parsed_args.buckets else "upload")
 
-            # Determine whether the selected dataset is a single file or a directory
-            src_path = Path(source_path)
+        # Tool parameters
+        self.snowplow_rust_param_sets = parsed_args.rust_params or []
+        self.include_default_snowplow_rust = True if parsed_args.include_default_rust is None else parsed_args.include_default_rust
+        self.snowcopy_param_sets = parsed_args.snowcopy_params or []
+        self.include_default_snowcopy = True if parsed_args.include_default_snowcopy is None else parsed_args.include_default_snowcopy
 
-            if src_path.is_file():
-                # Compare a single file: expect it to be downloaded at the bucket root with the same name
-                dst_file = download_dir / src_path.name
-                # Print the exact files being compared to aid debugging
-                try:
-                    print(
-                        f"Comparing single file for correctness...\n"
-                        f"  Source:     {src_path.resolve()}\n"
-                        f"  Downloaded: {dst_file.resolve()}"
-                    )
-                except Exception:
-                    print(
-                        "Comparing single file for correctness...\n"
-                        f"  Source:     {src_path}\n"
-                        f"  Downloaded: {dst_file}"
-                    )
-                ok, report = self.compare_files(src_path, dst_file, mtime_comparison)
-            else:
-                # Directory vs directory comparison
-                src_compare_dir = src_path
-                # Print the exact directories being compared to aid debugging
-                try:
-                    print(
-                        f"Comparing directories for correctness...\n"
-                        f"  Source:     {src_compare_dir.resolve()}\n"
-                        f"  Downloaded: {download_dir.resolve()}"
-                    )
-                except Exception:
-                    # Fallback to non-resolved paths if .resolve() fails
-                    print(
-                        "Comparing directories for correctness...\n"
-                        f"  Source:     {src_compare_dir}\n"
-                        f"  Downloaded: {download_dir}"
-                    )
-                ok, report = self.compare_directories(src_compare_dir, download_dir)
-            if ok:
-                if mtime_comparison:
-                    print("Correctness OK: Downloaded content matches the source exactly (structure, file contents and modified time).")
-                else:
-                    print("Correctness OK: Downloaded content matches the source exactly (structure and file contents).")
-            else:
-                print("Correctness FAILED: Differences detected.")
-                print(report)
-            # Leave the downloaded folder for inspection; no cleanup here
-            return
+        # Timeout
+        self.max_runtime_seconds = parsed_args.timeout
+
+        # Resolve tools
+        if parsed_args.tools:
+            raw_tools = []
+            for t in parsed_args.tools:
+                raw_tools.extend([x.strip() for x in t.split(",") if x.strip()])
+            selected_tools = []
+            for t in raw_tools:
+                norm = self.normalize_tool_name(t)
+                if not norm:
+                    print(f"Error: Tool '{t}' not found. Available tools: {list(self.tools_paths.keys())}")
+                    return 1
+                selected_tools.append(norm)
         else:
-            all_successful = True
-            for test_name in selected_tests:
-                source_path = tests[test_name]
-                # Only purge the upload bucket when benchmarking uploads
-                if self.operation_mode == "upload":
-                    self.purge_bucket()
-                # Determine the correct bucket per test.
-                # In download mode we run one test per selected bucket and must pass that specific bucket,
-                # not a single global/last-selected bucket.
-                if self.operation_mode == "download":
-                    # Tests are created as keys like "download_<bucket>"
-                    if isinstance(test_name, str) and test_name.startswith("download_"):
-                        per_test_bucket = test_name[len("download_") :]
-                    else:
-                        # Fallback: use last-selected if naming doesn't match (shouldn't happen)
-                        per_test_bucket = self.selected_download_bucket
-                else:
-                    per_test_bucket = self.get_bucket_name()
-
-                if not self.run_benchmark(
-                    test_name,
-                    source_path,
-                    selected_tools,
-                    warmup,
-                    runs,
-                    run_reports_dir,
-                    self.operation_mode,
-                    bucket=per_test_bucket,
-                ):
-                    all_successful = False
-
-            if all_successful:
-                print(f"\nBenchmarks completed. Reports are available in {run_reports_dir.absolute()}")
+            if self.operation_mode == "correctness":
+                selected_tools = []
+                for t in ["snowplowRust", "snowplowGo", "snowcopy", "rclone", "s5cmd"]:
+                    norm = self.normalize_tool_name(t)
+                    if norm:
+                        selected_tools = [norm]
+                        break
+                if not selected_tools:
+                    print("Error: No suitable tools found for correctness test.")
+                    return 1
             else:
-                print(f"\nBenchmarks finished with errors. Some reports might be missing in {run_reports_dir.absolute()}")
+                order = ["rclone", "s5cmd", "snowplowGo", "snowplowRust", "snowcopy"] if self.operation_mode == "download" else ["rclone", "s5cmd", "snowplowGo", "snowplowRust", "snowplowJava", "snowcopy"]
+                selected_tools = []
+                for t in order:
+                    norm = self.normalize_tool_name(t)
+                    if norm:
+                        selected_tools.append(norm)
+                if not selected_tools:
+                    print("Error: No available tools detected to benchmark.")
+                    return 1
+
+        if self.operation_mode == "correctness" and len(selected_tools) > 1:
+            selected_tools = [selected_tools[0]]
+
+        # Resolve tests and datasets
+        tests_map = {}
+        if self.operation_mode in ("upload", "correctness"):
+            all_known = self.get_available_upload_tests()
+            if parsed_args.tests:
+                raw_tests = []
+                for t in parsed_args.tests:
+                    raw_tests.extend([x.strip() for x in t.split(",") if x.strip()])
+                selected_tests = []
+                needed_datasets = []
+                for t in raw_tests:
+                    norm = self.normalize_test_name(t)
+                    if not norm:
+                        print(f"Error: Test '{t}' not recognized. Available tests: {list(all_known.keys())}")
+                        return 1
+                    selected_tests.append(norm)
+                    ds = self.dataset_for_test(norm)
+                    if ds and ds not in needed_datasets:
+                        needed_datasets.append(ds)
+                self.ensure_selected_datasets(specific_datasets=needed_datasets, allow_prompt=False)
+            else:
+                configured_ds = self.config.get("datasets_selected")
+                if self.operation_mode == "correctness":
+                    needed_ds = ["testData2"]
+                    selected_tests = ["s3_testdata2"]
+                else:
+                    needed_ds = list(configured_ds) if configured_ds else ["testData1", "testData2"]
+                    selected_tests = [k for k in all_known if self.dataset_for_test(k) in needed_ds]
+                    if not selected_tests:
+                        selected_tests = ["s3_testdata2"]
+                self.ensure_selected_datasets(specific_datasets=needed_ds, allow_prompt=False)
+
+            if self.operation_mode == "correctness" and len(selected_tests) > 1:
+                selected_tests = [selected_tests[0]]
+
+            tests_map = {k: str(all_known[k]) for k in selected_tests if k in all_known}
+
+            if parsed_args.staging_dir:
+                self.upload_staging_dir = Path(parsed_args.staging_dir).resolve()
+                try:
+                    self.upload_staging_dir.mkdir(parents=True, exist_ok=True)
+                except Exception as e:
+                    print(f"Error creating staging directory '{self.upload_staging_dir}': {e}")
+                    return 1
+            else:
+                self.upload_staging_dir = None
+
+        elif self.operation_mode == "download":
+            if parsed_args.buckets:
+                raw_buckets = []
+                for b in parsed_args.buckets:
+                    raw_buckets.extend([x.strip() for x in b.split(",") if x.strip()])
+                selected_buckets = raw_buckets
+            else:
+                buckets = self.list_buckets()
+                if not buckets:
+                    print("Error: No buckets detected or unable to list buckets via rclone.")
+                    return 1
+                selected_buckets = sorted(buckets)
+
+            base_dl = Path(parsed_args.download_dir).resolve() if parsed_args.download_dir else self.download_base_dir
+            self._download_targets = {}
+            for b in selected_buckets:
+                target = base_dl / b
+                try:
+                    target.mkdir(parents=True, exist_ok=True)
+                except Exception as e:
+                    print(f"Error creating download folder '{target}': {e}")
+                    return 1
+                self._download_targets[b] = str(target)
+                tests_map[f"download_{b}"] = str(target)
+            selected_tests = list(tests_map.keys())
+
+        if self.operation_mode == "correctness":
+            warmup = runs = 0
+            mtime_comparison = bool(parsed_args.mtime)
+        else:
+            warmup = parsed_args.warmup if parsed_args.warmup is not None else 3
+            runs = parsed_args.runs if parsed_args.runs is not None else 10
+            mtime_comparison = False
+
+        ok = self.execute_test_run(
+            mode=self.operation_mode,
+            selected_tools=selected_tools,
+            selected_tests=selected_tests,
+            tests_map=tests_map,
+            warmup=warmup,
+            runs=runs,
+            mtime_comparison=mtime_comparison,
+        )
+        return 0 if ok else 1
+
+    def run(self, argv: list[str] | None = None) -> int:
+        """Entry point for the benchmarking application."""
+        if argv is None:
+            argv = sys.argv[1:]
+
+        parser = build_parser()
+        try:
+            parsed_args = parser.parse_args(argv)
+        except SystemExit as e:
+            return int(e.code) if isinstance(e.code, int) else 0
+
+        try:
+            if is_non_interactive(parsed_args):
+                return self.run_non_interactive(parsed_args)
+            else:
+                return self.run_interactive(parsed_args)
+        except KeyboardInterrupt:
+            print("\nCancelled by user\n")
+            return 1
 
     # -------------------- Tool resolution helpers --------------------
     def resolve_base(self, tool_value: str) -> str:
@@ -2129,105 +2652,344 @@ class BenchmarkingApp:
                 h.update(chunk)
         return h.hexdigest()
 
-if __name__ == "__main__":
-    # Internal helper mode used by hyperfine --prepare/--cleanup.
-    # Keeps bucket cleanup logic in Python so we can suppress expected 404s and control retries.
-    if len(sys.argv) > 1:
-        if sys.argv[1] == "--purge-bucket":
+def preprocess_argv(argv: list[str]) -> list[str]:
+    """Preprocess CLI arguments so flags like --rust-params "-r 40" are converted to --rust-params=-r 40."""
+    result = []
+    param_flags = {
+        "--rust-params",
+        "--snowplow-rust-params",
+        "--snowcopy-params",
+    }
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in param_flags and i + 1 < len(argv):
+            val = argv[i + 1]
+            result.append(f"{arg}={val}")
+            i += 2
+        else:
+            result.append(arg)
+            i += 1
+    return result
+
+
+class SnowbenchArgumentParser(argparse.ArgumentParser):
+    """Custom ArgumentParser that preprocesses arguments with leading dashes."""
+    def parse_args(self, args=None, namespace=None):
+        if args is None:
+            args = sys.argv[1:]
+        args = preprocess_argv(args)
+        return super().parse_args(args, namespace)
+
+    def parse_known_args(self, args=None, namespace=None):
+        if args is None:
+            args = sys.argv[1:]
+        args = preprocess_argv(args)
+        return super().parse_known_args(args, namespace)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build and return the argument parser for snowbench."""
+    parser = SnowbenchArgumentParser(
+        prog="snowbench",
+        description="Snowbench - S3 benchmarking suite for SnowPlow, Snowcopy, rclone, and s5cmd.",
+    )
+    parser.add_argument(
+        "-m", "--mode",
+        choices=["upload", "download", "correctness"],
+        type=str.lower,
+        default=None,
+        help="Operation mode to benchmark (upload, download, correctness).",
+    )
+    parser.add_argument(
+        "-t", "--tools", "--tool",
+        nargs="+",
+        dest="tools",
+        default=None,
+        help="One or more tools to benchmark (e.g., rclone, s5cmd, snowplowGo, snowplowRust, snowplowJava, snowcopy, or variant filenames).",
+    )
+    parser.add_argument(
+        "--tests", "--test", "--datasets", "--dataset",
+        nargs="+",
+        dest="tests",
+        default=None,
+        help="One or more tests or datasets to benchmark/verify (e.g., s3_testdata1, s3_testdata2, s3_testdata2_x3, s3_testdata3, s3_testdata4, s3_singleMedium, s3_bigfile1, s3_small, s3_tiny).",
+    )
+    parser.add_argument(
+        "-b", "--buckets", "--bucket",
+        nargs="+",
+        dest="buckets",
+        default=None,
+        help="One or more S3 bucket names to download from (in download mode).",
+    )
+    parser.add_argument(
+        "--download-dir", "--base-download-dir",
+        dest="download_dir",
+        default=None,
+        help="Base folder path to download into (defaults to downloads/).",
+    )
+    parser.add_argument(
+        "--staging-dir", "--upload-staging-dir",
+        dest="staging_dir",
+        default=None,
+        help="Staging folder to upload from (e.g., RAM disk /dev/shm/staging).",
+    )
+    parser.add_argument(
+        "-w", "--warmup",
+        type=int,
+        default=None,
+        help="Number of warmup runs before benchmark measurements (default: 3).",
+    )
+    parser.add_argument(
+        "-r", "--runs",
+        type=int,
+        default=None,
+        help="Number of benchmark measurement runs (default: 10).",
+    )
+    parser.add_argument(
+        "--rust-params", "--snowplow-rust-params",
+        action="append",
+        dest="rust_params",
+        default=None,
+        help="Extra parameter string for snowplowRust. Can be passed multiple times for multiple parameter configurations.",
+    )
+    parser.add_argument(
+        "--include-default-rust", "--include-default-snowplow-rust",
+        action="store_true",
+        dest="include_default_rust",
+        default=None,
+        help="Include the default snowplowRust run without extra parameters.",
+    )
+    parser.add_argument(
+        "--no-default-rust", "--no-default-snowplow-rust",
+        action="store_false",
+        dest="include_default_rust",
+        help="Do NOT include the default snowplowRust run when extra parameter sets are provided.",
+    )
+    parser.add_argument(
+        "--snowcopy-params",
+        action="append",
+        dest="snowcopy_params",
+        default=None,
+        help="Extra parameter string for snowcopy. Can be passed multiple times.",
+    )
+    parser.add_argument(
+        "--include-default-snowcopy",
+        action="store_true",
+        dest="include_default_snowcopy",
+        default=None,
+        help="Include the default snowcopy run without extra parameters.",
+    )
+    parser.add_argument(
+        "--no-default-snowcopy",
+        action="store_false",
+        dest="include_default_snowcopy",
+        help="Do NOT include the default snowcopy run when extra parameter sets are provided.",
+    )
+    parser.add_argument(
+        "--timeout", "--max-runtime",
+        type=int,
+        dest="timeout",
+        default=None,
+        help="Maximum runtime in seconds per program (Linux only).",
+    )
+    parser.add_argument(
+        "--mtime", "--mtime-comparison",
+        action="store_true",
+        dest="mtime",
+        default=None,
+        help="Include modified time comparison for correctness test.",
+    )
+    parser.add_argument(
+        "--no-mtime",
+        action="store_false",
+        dest="mtime",
+        help="Disable modified time comparison for correctness test.",
+    )
+    parser.add_argument(
+        "-c", "--config", "--config-file",
+        dest="config_file",
+        default=None,
+        help="Path to bench_config.json configuration file.",
+    )
+    parser.add_argument(
+        "--s3-access-key",
+        dest="s3_access_key",
+        default=None,
+        help="S3 access key.",
+    )
+    parser.add_argument(
+        "--s3-secret-key",
+        dest="s3_secret_key",
+        default=None,
+        help="S3 secret key.",
+    )
+    parser.add_argument(
+        "--s3-url",
+        dest="s3_url",
+        default=None,
+        help="S3 endpoint URL.",
+    )
+    parser.add_argument(
+        "--s3-region",
+        dest="s3_region",
+        default=None,
+        help="S3 region (default: us-east-1).",
+    )
+    parser.add_argument(
+        "--bucket-suffix",
+        dest="bucket_suffix",
+        default=None,
+        help="Unique bucket suffix for the test bucket (used as bench-test-<suffix>).",
+    )
+    parser.add_argument(
+        "-y", "--non-interactive", "--batch",
+        action="store_true",
+        dest="non_interactive",
+        default=False,
+        help="Run benchmarks non-interactively without prompt interview.",
+    )
+    parser.add_argument(
+        "-i", "--interactive",
+        action="store_true",
+        dest="interactive",
+        default=False,
+        help="Force interactive flow.",
+    )
+    return parser
+
+
+def is_non_interactive(parsed_args: argparse.Namespace) -> bool:
+    """Determine whether to run in non-interactive or interactive mode.
+    
+    Returns True if explicit non-interactive flag was passed (-y/--non-interactive)
+    or if all required information for a test run is fully provided via CLI.
+    """
+    if getattr(parsed_args, "interactive", False):
+        return False
+    if getattr(parsed_args, "non_interactive", False):
+        return True
+
+    # Check if all required parameters for a complete testrun are provided
+    mode = parsed_args.mode
+    if not mode:
+        return False
+
+    if not parsed_args.tools:
+        return False
+
+    if mode in ("upload", "correctness"):
+        if not parsed_args.tests:
+            return False
+    elif mode == "download":
+        if not parsed_args.buckets:
+            return False
+
+    if mode != "correctness":
+        if parsed_args.warmup is None or parsed_args.runs is None:
+            return False
+
+    return True
+
+
+def handle_internal_helpers(argv: list[str]) -> bool:
+    """Handle internal CLI helper flags used by hyperfine --prepare / --cleanup."""
+    if not argv:
+        return False
+    first = argv[0]
+    if first == "--purge-bucket":
+        app = BenchmarkingApp()
+        if not app.load_config():
+            print(f"Error: Missing {CONFIG_FILE}. Run the benchmark once to configure S3 access first.")
+            sys.exit(1)
+        app.ensure_bucket_suffix()
+        app.setup_tools()
+        app.configure_tools()
+        app.purge_bucket()
+        sys.exit(0)
+    elif first == "--prepare-download-dir":
+        if len(argv) < 2:
+            print("Error: --prepare-download-dir requires a path argument")
+            sys.exit(2)
+        target = Path(argv[1])
+        try:
+            if target.exists():
+                shutil.rmtree(target)
+            target.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            print(f"Error preparing download directory '{target}': {e}")
+            sys.exit(3)
+        sys.exit(0)
+    elif first == "--cleanup-dir":
+        if len(argv) < 2:
+            print("Error: --cleanup-dir requires a path argument")
+            sys.exit(2)
+        target = Path(argv[1])
+        try:
+            if target.exists():
+                shutil.rmtree(target)
+            target.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            print(f"Error cleaning directory '{target}': {e}")
+            sys.exit(3)
+        sys.exit(0)
+    elif first == "--prepare-upload":
+        if len(argv) < 4:
+            print("Error: --prepare-upload requires <src_path> <staging_dir> <bucket>")
+            sys.exit(2)
+        src = Path(argv[1])
+        staging = Path(argv[2])
+        bucket_name = argv[3]
+        try:
+            print(f"Starting staging: copying data from '{src.resolve()}' to '{staging.resolve()}'...")
+        except Exception:
+            print(f"Starting staging: copying data from '{src}' to '{staging}'...")
+        if bucket_name:
             app = BenchmarkingApp()
             if not app.load_config():
                 print(f"Error: Missing {CONFIG_FILE}. Run the benchmark once to configure S3 access first.")
                 sys.exit(1)
-            # Ensure bucket suffix is present to derive the correct bucket name
             app.ensure_bucket_suffix()
             app.setup_tools()
             app.configure_tools()
-            app.purge_bucket()
-            sys.exit(0)
-        elif sys.argv[1] == "--prepare-download-dir":
-            # Delete and recreate the given directory
-            if len(sys.argv) < 3:
-                print("Error: --prepare-download-dir requires a path argument")
-                sys.exit(2)
-            target = Path(sys.argv[2])
             try:
-                if target.exists():
-                    shutil.rmtree(target)
-                target.mkdir(parents=True, exist_ok=True)
+                app.purge_bucket()
             except Exception as e:
-                print(f"Error preparing download directory '{target}': {e}")
-                sys.exit(3)
-            sys.exit(0)
-        elif sys.argv[1] == "--cleanup-dir":
-            if len(sys.argv) < 3:
-                print("Error: --cleanup-dir requires a path argument")
-                sys.exit(2)
-            target = Path(sys.argv[2])
-            try:
-                if target.exists():
-                    shutil.rmtree(target)
-                target.mkdir(parents=True, exist_ok=True)
-            except Exception as e:
-                print(f"Error cleaning directory '{target}': {e}")
-                sys.exit(3)
-            sys.exit(0)
-        elif sys.argv[1] == "--prepare-upload":
-            # Usage: --prepare-upload <src_path> <staging_dir> <bucket>
-            if len(sys.argv) < 5:
-                print("Error: --prepare-upload requires <src_path> <staging_dir> <bucket>")
-                sys.exit(2)
-            src = Path(sys.argv[2])
-            staging = Path(sys.argv[3])
-            bucket_name = sys.argv[4]
-            # Announce staging start
-            try:
-                print(f"Starting staging: copying data from '{src.resolve()}' to '{staging.resolve()}'...")
-            except Exception:
-                # Fallback if resolve() fails
-                print(f"Starting staging: copying data from '{src}' to '{staging}'...")
-            # 1) Optionally purge the bucket (if provided)
-            if bucket_name:
-                app = BenchmarkingApp()
-                if not app.load_config():
-                    print(f"Error: Missing {CONFIG_FILE}. Run the benchmark once to configure S3 access first.")
-                    sys.exit(1)
-                app.ensure_bucket_suffix()
-                app.setup_tools()
-                app.configure_tools()
-                # Override derived bucket with provided one if it differs (for download mode bucket selection)
-                try:
-                    app.purge_bucket()
-                except Exception as e:
-                    print(f"Warning: purge step failed or unavailable: {e}")
-            # 2) Clean staging folder
-            try:
-                if staging.exists():
-                    shutil.rmtree(staging)
-                staging.mkdir(parents=True, exist_ok=True)
-            except Exception as e:
-                print(f"Error preparing staging directory '{staging}': {e}")
-                sys.exit(3)
-            # 3) Copy data from src to staging
-            try:
-                if src.is_file():
-                    shutil.copy2(src, staging / src.name)
-                elif src.is_dir():
-                    # Copy contents of src into staging (not the top directory itself)
-                    for item in src.iterdir():
-                        dst_item = staging / item.name
-                        if item.is_dir():
-                            shutil.copytree(item, dst_item)
-                        else:
-                            shutil.copy2(item, dst_item)
-                else:
-                    print(f"Error: source path '{src}' does not exist")
-                    sys.exit(4)
-                # Announce staging completion
-                print("Staging completed.")
-            except Exception as e:
-                print(f"Error staging upload data from '{src}' to '{staging}': {e}")
-                sys.exit(5)
-            sys.exit(0)
+                print(f"Warning: purge step failed or unavailable: {e}")
+        try:
+            if staging.exists():
+                shutil.rmtree(staging)
+            staging.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            print(f"Error preparing staging directory '{staging}': {e}")
+            sys.exit(3)
+        try:
+            if src.is_file():
+                shutil.copy2(src, staging / src.name)
+            elif src.is_dir():
+                for item in src.iterdir():
+                    dst_item = staging / item.name
+                    if item.is_dir():
+                        shutil.copytree(item, dst_item)
+                    else:
+                        shutil.copy2(item, dst_item)
+            else:
+                print(f"Error: source path '{src}' does not exist")
+                sys.exit(4)
+            print("Staging completed.")
+        except Exception as e:
+            print(f"Error staging upload data from '{src}' to '{staging}': {e}")
+            sys.exit(5)
+        sys.exit(0)
+    return False
 
-    app = BenchmarkingApp()
-    app.run()
+
+if __name__ == "__main__":
+    try:
+        if handle_internal_helpers(sys.argv[1:]):
+            sys.exit(0)
+        app = BenchmarkingApp()
+        sys.exit(app.run() or 0)
+    except KeyboardInterrupt:
+        print("\nCancelled by user\n")
+        sys.exit(1)

@@ -43,7 +43,7 @@ class Question:
             return await self.unsafe_ask_async(patch_stdout)
         except KeyboardInterrupt:
             print("{}".format(kbi_msg))
-            return None
+            sys.exit(1)
 
     def ask(
         self, patch_stdout: bool = False, kbi_msg: str = DEFAULT_KBI_MESSAGE
@@ -64,7 +64,7 @@ class Question:
             return self.unsafe_ask(patch_stdout)
         except KeyboardInterrupt:
             print("{}".format(kbi_msg))
-            return None
+            sys.exit(1)
 
     def unsafe_ask(self, patch_stdout: bool = False) -> Any:
         """Ask the question synchronously and return user response.

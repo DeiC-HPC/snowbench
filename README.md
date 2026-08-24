@@ -54,9 +54,17 @@ What the deploy script does
 How end users should run snowbench
 After extraction (either by running deploy_script.py or receiving an already-extracted folder), instruct users to:
 - Place their SnowPlow binaries/JAR into snowplow/
-- Run the launcher (preferred):
+- Run the launcher (interactive mode by default):
   - Linux/macOS: python3 /path/to/snowbench_deploy/run_snowbench.py
   - Windows:     python  C:\\path\\to\\snowbench_deploy\\run_snowbench.py
+- Or run in non-interactive mode directly via CLI flags:
+  - `python run_snowbench.py --mode upload --tools rclone s5cmd --tests s3_testdata1 s3_testdata2 --warmup 3 --runs 10`
+  - `python run_snowbench.py --mode download --tools rclone s5cmd --buckets my-bucket`
+  - `python run_snowbench.py --mode correctness --tools snowplowRust --tests s3_testdata1 --mtime`
+
+Reports & Reproduction
+- Reports are written under `reports/<timestamp>/`.
+- In addition to individual benchmark markdown and JSON files, a top-level `summary.md` is generated with metadata and the exact non-interactive reproduction command.
 
 Notes for maintainers
 - The builder (build_deploy_script.py) assembles deploy_script.py by embedding a ZIP of the snowbench/ directory as base64 inside a Python template. Keep comments in the template simple—avoid multi-line comments that could break quoting once inlined.

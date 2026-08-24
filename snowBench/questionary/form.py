@@ -94,7 +94,7 @@ class Form:
             return self.unsafe_ask(patch_stdout)
         except KeyboardInterrupt:
             print(kbi_msg)
-            return {}
+            sys.exit(1)
 
     async def ask_async(
         self, patch_stdout: bool = False, kbi_msg: str = DEFAULT_KBI_MESSAGE
@@ -114,4 +114,4 @@ class Form:
             return await self.unsafe_ask_async(patch_stdout)
         except KeyboardInterrupt:
             print(kbi_msg)
-            return {}
+            sys.exit(1)

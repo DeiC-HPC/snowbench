@@ -542,6 +542,235 @@ class TestSnowbenchCLI(unittest.TestCase):
                 self.assertEqual(ret, 0)
                 mock_ensure_ds.assert_called_with(specific_datasets=["testData4"], allow_prompt=False)
 
+    def test_dry_run_flag_parsing(self):
+        """Test --dry-run CLI argument parsing."""
+        args = self.parser.parse_args(["--dry-run"])
+        self.assertTrue(args.dry_run)
+
+        args = self.parser.parse_args(["--mode", "upload", "--tools", "rclone", "--tests", "s3_testdata1", "--dry-run"])
+        self.assertTrue(args.dry_run)
+
+    def test_reproduction_command_with_dry_run(self):
+        """Reproduction command should include --dry-run when dry_run=True."""
+        app = BenchmarkingApp(dry_run=True)
+        cmd = app.generate_reproduction_command(
+            mode="upload",
+            tools=["rclone"],
+            tests=["s3_testdata1"],
+            warmup=1,
+            runs=2,
+            dry_run=True,
+        )
+        self.assertIn("--dry-run", cmd)
+        self.assertIn("python run_snowbench.py --mode upload", cmd)
+
+        cmd_no_dry = app.generate_reproduction_command(
+            mode="upload",
+            tools=["rclone"],
+            tests=["s3_testdata1"],
+            warmup=1,
+            runs=2,
+            dry_run=False,
+        )
+        self.assertNotIn("--dry-run", cmd_no_dry)
+
+    def test_dry_run_non_interactive_upload(self):
+        """Dry-run non-interactive upload should simulate execution and not write reports or invoke subprocesses."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_file = Path(tmpdir) / "test_config.json"
+            cfg_file.write_text(json.dumps({
+                "s3_access_key": "AKEY",
+                "s3_secret_key": "SKEY",
+                "s3_url": "https://s3.example.com",
+                "bucket_suffix": "testrunsfx",
+            }), encoding="utf-8")
+            
+            reports_dir = Path(tmpdir) / "reports"
+            with patch("snowBench.snowbench.REPORTS_DIR", reports_dir), \
+                 patch("subprocess.run") as mock_subproc:
+                app = BenchmarkingApp(config_file=cfg_file)
+                
+                import io
+                captured_out = io.StringIO()
+                old_stdout = sys.stdout
+                try:
+                    sys.stdout = captured_out
+                    ret = app.run([
+                        "--mode", "upload",
+                        "--tools", "rclone", "s5cmd",
+                        "--tests", "s3_testdata1",
+                        "--warmup", "1",
+                        "--runs", "2",
+                        "--dry-run",
+                        "--config", str(cfg_file),
+                    ])
+                finally:
+                    sys.stdout = old_stdout
+
+                self.assertEqual(ret, 0)
+                mock_subproc.assert_not_called()
+                output = captured_out.getvalue()
+                self.assertIn("[DRY-RUN]", output)
+                self.assertIn("python run_snowbench.py --mode upload", output)
+                self.assertIn("--dry-run", output)
+                # Ensure no reports created
+                self.assertFalse(reports_dir.exists())
+
+    def test_dry_run_non_interactive_download(self):
+        """Dry-run non-interactive download should simulate download without creating folders or running tools."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_file = Path(tmpdir) / "test_config.json"
+            cfg_file.write_text(json.dumps({
+                "s3_access_key": "AKEY",
+                "s3_secret_key": "SKEY",
+                "s3_url": "https://s3.example.com",
+                "bucket_suffix": "testrunsfx",
+            }), encoding="utf-8")
+
+            dl_dir = Path(tmpdir) / "downloads"
+            with patch("subprocess.run") as mock_subproc:
+                app = BenchmarkingApp(config_file=cfg_file)
+                
+                import io
+                captured_out = io.StringIO()
+                old_stdout = sys.stdout
+                try:
+                    sys.stdout = captured_out
+                    ret = app.run([
+                        "--mode", "download",
+                        "--tools", "rclone",
+                        "--buckets", "bench-sample-bucket",
+                        "--download-dir", str(dl_dir),
+                        "--warmup", "1",
+                        "--runs", "2",
+                        "--dry-run",
+                        "--config", str(cfg_file),
+                    ])
+                finally:
+                    sys.stdout = old_stdout
+
+                self.assertEqual(ret, 0)
+                mock_subproc.assert_not_called()
+                output = captured_out.getvalue()
+                self.assertIn("[DRY-RUN]", output)
+                self.assertIn("--mode download", output)
+                self.assertIn("--buckets bench-sample-bucket", output)
+                self.assertIn("--dry-run", output)
+                self.assertFalse((dl_dir / "bench-sample-bucket").exists())
+
+    def test_dry_run_non_interactive_correctness(self):
+        """Dry-run non-interactive correctness test should simulate verification and print repro command."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_file = Path(tmpdir) / "test_config.json"
+            cfg_file.write_text(json.dumps({
+                "s3_access_key": "AKEY",
+                "s3_secret_key": "SKEY",
+                "s3_url": "https://s3.example.com",
+                "bucket_suffix": "testrunsfx",
+            }), encoding="utf-8")
+
+            with patch("subprocess.run") as mock_subproc:
+                app = BenchmarkingApp(config_file=cfg_file)
+                
+                import io
+                captured_out = io.StringIO()
+                old_stdout = sys.stdout
+                try:
+                    sys.stdout = captured_out
+                    ret = app.run([
+                        "--mode", "correctness",
+                        "--tools", "snowplowRust",
+                        "--tests", "s3_testdata1",
+                        "--mtime",
+                        "--dry-run",
+                        "--config", str(cfg_file),
+                    ])
+                finally:
+                    sys.stdout = old_stdout
+
+                self.assertEqual(ret, 0)
+                mock_subproc.assert_not_called()
+                output = captured_out.getvalue()
+                self.assertIn("[DRY-RUN]", output)
+                self.assertIn("Correctness test simulation completed successfully", output)
+                self.assertIn("--mode correctness", output)
+                self.assertIn("--mtime", output)
+                self.assertIn("--dry-run", output)
+
+    def test_dry_run_cli_flag_in_interactive_mode(self):
+        """Passing --dry-run on CLI in interactive mode should activate dry-run mode without questionnaire asking for it."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_file = Path(tmpdir) / "test_config.json"
+            cfg_file.write_text(json.dumps({
+                "s3_access_key": "AKEY",
+                "s3_secret_key": "SKEY",
+                "s3_url": "https://s3.example.com",
+                "bucket_suffix": "testrunsfx",
+            }), encoding="utf-8")
+            
+            app = BenchmarkingApp(config_file=cfg_file)
+            with patch("questionary.select") as mock_select, \
+                 patch("questionary.checkbox") as mock_checkbox, \
+                 patch("questionary.confirm") as mock_confirm, \
+                 patch("questionary.text") as mock_text, \
+                 patch("subprocess.run") as mock_subproc:
+
+                # Confirmations:
+                # 1. Use staging? -> False
+                # 2. Add extra rust params? -> False
+                mock_confirm.return_value.ask.side_effect = [False, False]
+                mock_select.return_value.ask.return_value = "Upload"
+                mock_checkbox.return_value.ask.side_effect = [
+                    ["rclone"],  # tools
+                    ["s3_testdata1"],  # tests
+                ]
+                mock_text.return_value.ask.side_effect = ["1", "2"]  # warmup, runs
+
+                ret = app.run(["--config", str(cfg_file), "--dry-run", "--interactive"])
+                self.assertEqual(ret, 0)
+                self.assertTrue(app.dry_run)
+                mock_subproc.assert_not_called()
+
+    def test_dry_run_zero_files_or_dirs_created(self):
+        """Confirm that no files or directories are created during a dry run."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_base = Path(tmpdir) / "snowbench_run"
+            temp_base.mkdir()
+
+            dummy_cfg = temp_base / "bench_config.json"
+            dummy_cfg.write_text(json.dumps({
+                "s3_access_key": "AKEY",
+                "s3_secret_key": "SKEY",
+                "s3_url": "https://s3.example.com",
+                "bucket_suffix": "testrunsfx",
+            }), encoding="utf-8")
+
+            # Track initial items inside temp_base
+            initial_items = set(temp_base.iterdir())
+
+            with patch("snowBench.snowbench.BASE_DIR", temp_base), \
+                 patch("snowBench.snowbench.TOOLS_DIR", temp_base / "tools"), \
+                 patch("snowBench.snowbench.SNOWPLOW_DIR", temp_base / "snowplow"), \
+                 patch("snowBench.snowbench.SNOWCOPY_DIR", temp_base / "snowcopy"), \
+                 patch("snowBench.snowbench.REPORTS_DIR", temp_base / "reports"), \
+                 patch("subprocess.run"):
+
+                app = BenchmarkingApp(config_file=dummy_cfg)
+                ret = app.run([
+                    "--mode", "upload",
+                    "--tools", "rclone", "s5cmd",
+                    "--tests", "s3_testdata1",
+                    "--warmup", "1",
+                    "--runs", "2",
+                    "--dry-run",
+                    "--config", str(dummy_cfg),
+                ])
+                self.assertEqual(ret, 0)
+
+            # Check that nothing new was written to temp_base
+            after_items = set(temp_base.iterdir())
+            self.assertEqual(initial_items, after_items)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,7 +58,8 @@ JRE_URLS = {
 }
 
 class BenchmarkingApp:
-    def __init__(self, config_file: Path | None = None):
+    def __init__(self, config_file: Path | None = None, dry_run: bool = False):
+        self.dry_run = dry_run
         self.config_file = Path(config_file) if config_file else CONFIG_FILE
         self.config = {}
         self.os_type = platform.system()
@@ -86,12 +87,6 @@ class BenchmarkingApp:
         # Customization for snowcopy: extra parameter strings and include default run
         self.snowcopy_param_sets: list[str] = []
         self.include_default_snowcopy: bool = True
-        
-        # Ensure directories exist
-        TOOLS_DIR.mkdir(exist_ok=True)
-        SNOWPLOW_DIR.mkdir(exist_ok=True)
-        SNOWCOPY_DIR.mkdir(exist_ok=True)
-        REPORTS_DIR.mkdir(exist_ok=True)
 
     def load_config(self):
         if self.config_file.exists():
@@ -101,6 +96,8 @@ class BenchmarkingApp:
         return False
 
     def save_config(self):
+        if getattr(self, "dry_run", False):
+            return
         with open(self.config_file, 'w') as f:
             json.dump(self.config, f, indent=4)
 
@@ -221,6 +218,10 @@ class BenchmarkingApp:
             print(f"Unsupported OS for {name}: {self.os_type}")
             return None
 
+        if self.dry_run:
+            print(f"[DRY-RUN] Would download and extract {name} from {url}")
+            return None
+
         target_dir = TOOLS_DIR / name
         if target_dir.exists() and any(target_dir.iterdir()):
             return target_dir
@@ -285,6 +286,16 @@ class BenchmarkingApp:
         self.tools_paths[tool_key] = None
 
     def setup_tools(self):
+        if self.dry_run:
+            print("[DRY-RUN] Skipping tool downloads and runtime checks.")
+            for tool_key in ("hyperfine", "rclone", "s5cmd", "java"):
+                if tool_key not in self.tools_paths:
+                    ext = ".exe" if self.os_type == "Windows" else ""
+                    self.tools_paths[tool_key] = str((TOOLS_DIR / f"{tool_key}{ext}").resolve())
+            return
+
+        TOOLS_DIR.mkdir(exist_ok=True)
+
         # Download missing tools
         self.ensure_tool("hyperfine", HYPERFINE_URLS, "hyperfine")
         self.ensure_tool("rclone", RCLONE_URLS, "rclone")
@@ -376,6 +387,10 @@ class BenchmarkingApp:
             cand = sorted(cand, key=lambda x: (len(x.name), x.name.lower()))
             return cand
 
+        if not self.dry_run:
+            SNOWPLOW_DIR.mkdir(exist_ok=True)
+            SNOWCOPY_DIR.mkdir(exist_ok=True)
+
         while True:
             # Reset state for re-scan
             for k in ("snowplowGo", "snowplowRust", "snowplowJava", "snowcopy"):
@@ -427,6 +442,26 @@ class BenchmarkingApp:
             if not missing:
                 return True
 
+            if self.dry_run and missing:
+                defaults = {
+                    "snowplowGo": (SNOWPLOW_DIR / ("snowplowGo.exe" if self.os_type == "Windows" else "snowplowGo")),
+                    "snowplowRust": (SNOWPLOW_DIR / ("snowplowRust.exe" if self.os_type == "Windows" else "snowplowRust")),
+                    "snowplowJava": (SNOWPLOW_DIR / "SnowPlow.jar"),
+                    "snowcopy": (SNOWCOPY_DIR / ("snowcopy.exe" if self.os_type == "Windows" else "snowcopy")),
+                }
+                for m in list(missing):
+                    path = defaults[m]
+                    self.tools_paths[m] = str(path.resolve())
+                    self.tool_display_names[m] = path.name
+                    self.tools_variants[m] = [{
+                        "value": m,
+                        "path": str(path.resolve()),
+                        "filename": path.name,
+                    }]
+                    self.tool_value_to_path[m] = str(path.resolve())
+                    self.tool_value_to_base[m] = m
+                return True
+
             # If prompting is suppressed (e.g., immediately after automated setup),
             # do not open an interactive prompt. Log once and continue.
             if not prompt_user:
@@ -465,6 +500,20 @@ class BenchmarkingApp:
             subprocess.run(["xdg-open", str(path)])
 
     def configure_tools(self):
+        # Save config for s5cmd to environment variables
+        self.env = os.environ.copy()
+        self.env['S3_ENDPOINT_URL'] = self.config.get('s3_url', '')
+        self.env['AWS_REGION'] = self.config.get('s3_region', 'us-east-1')
+        self.env['AWS_ACCESS_KEY_ID'] = self.config.get('s3_access_key', '')
+        self.env['AWS_SECRET_ACCESS_KEY'] = self.config.get('s3_secret_key', '')
+
+        rclone_conf = BASE_DIR / "rclone.conf"
+        self.rclone_config_path = str(rclone_conf.absolute())
+
+        if self.dry_run:
+            print("[DRY-RUN] Skipping writing tool configuration files.")
+            return
+
         # snowplowGo and snowplowRust: config.json next to executable(s)
         config_json = {
             "s3_access_key": self.config['s3_access_key'],
@@ -507,7 +556,6 @@ class BenchmarkingApp:
             _write_java_props(Path(v["path"]).parent)
 
         # Rclone: rclone.conf
-        rclone_conf = BASE_DIR / "rclone.conf"
         with open(rclone_conf, 'w') as f:
             f.write(f"[{RCLONE_CONFIG_NAME}]\n")
             f.write("type = s3\n")
@@ -516,15 +564,7 @@ class BenchmarkingApp:
             f.write(f"secret_access_key = {self.config['s3_secret_key']}\n")
             f.write(f"endpoint = {self.config['s3_url']}\n")
             f.write(f"region = {self.config['s3_region']}\n")
-        self.rclone_config_path = str(rclone_conf.absolute())
         
-        # Save config for s5cmd to environment variables
-        self.env = os.environ.copy()
-        self.env['S3_ENDPOINT_URL'] = self.config['s3_url']
-        self.env['AWS_REGION'] = self.config['s3_region']
-        self.env['AWS_ACCESS_KEY_ID'] = self.config['s3_access_key']
-        self.env['AWS_SECRET_ACCESS_KEY'] = self.config['s3_secret_key']
-
         # Snowcopy: config.json in snowcopy/ and next to all variants
         snowcopy_config = {
             "version": 1,
@@ -724,6 +764,9 @@ class BenchmarkingApp:
 
     def purge_bucket(self):
         bucket = self.get_bucket_name()
+        if self.dry_run:
+            print(f"[DRY-RUN] Purging bucket {bucket}...")
+            return
         print(f"Purging bucket {bucket}...")
         rclone_bin = self.tools_paths.get('rclone')
         if rclone_bin:
@@ -814,6 +857,10 @@ class BenchmarkingApp:
         return cmd
 
     def generate_test_data(self):
+        if self.dry_run:
+            print("[DRY-RUN] Skipping test data generation.")
+            return
+
         # Migration/compatibility: older versions generated the data under `snowplow/testData2`
         # because the generator was executed with `cwd` set to the JAR directory.
         legacy_dir = SNOWPLOW_DIR / "testData2"
@@ -903,6 +950,10 @@ class BenchmarkingApp:
 
         Uses `java TestHelper.java <n>` for sets 1..4. Creates testData2_x3 by copying testData2.
         """
+        if self.dry_run:
+            print("[DRY-RUN] Skipping dataset generation.")
+            return
+
         if specific_datasets is not None:
             selected = list(specific_datasets)
         else:
@@ -1021,6 +1072,10 @@ class BenchmarkingApp:
 
         Safe to call multiple times: skips generation if directory already exists and is non-empty.
         """
+        if self.dry_run:
+            print("[DRY-RUN] Skipping test data generation.")
+            return
+
         # If already present and populated, skip
         try:
             if TEST_DATA3_DIR.exists() and any(TEST_DATA3_DIR.iterdir()):
@@ -1129,6 +1184,7 @@ class BenchmarkingApp:
         snowcopy_param_sets: list[str] | None = None,
         include_default_snowcopy: bool = True,
         mtime_comparison: bool = False,
+        dry_run: bool | None = None,
     ) -> str:
         """Generate a non-interactive CLI command string to reproduce the exact test run."""
         parts = ["python", "run_snowbench.py", "--mode", mode]
@@ -1186,6 +1242,10 @@ class BenchmarkingApp:
             if not include_default_snowcopy:
                 parts.append("--no-default-snowcopy")
 
+        is_dry = getattr(self, "dry_run", False) if dry_run is None else dry_run
+        if is_dry:
+            parts.append("--dry-run")
+
         return " ".join(parts)
 
     def write_summary_report(
@@ -1206,6 +1266,9 @@ class BenchmarkingApp:
         correctness_report: tuple[bool, str] | None = None,
     ) -> Path:
         """Write top-level summary.md report containing the reproduction command."""
+        if getattr(self, "dry_run", False):
+            return report_dir / "summary.md"
+
         repro_cmd = self.generate_reproduction_command(
             mode=mode,
             tools=tools,
@@ -1298,7 +1361,7 @@ class BenchmarkingApp:
         run_reports_dir: Path | None = None,
     ) -> bool:
         """Shared execution engine for benchmarks and correctness tests."""
-        if run_reports_dir is None:
+        if not self.dry_run and run_reports_dir is None:
             timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             run_reports_dir = REPORTS_DIR / timestamp
             run_reports_dir.mkdir(parents=True, exist_ok=True)
@@ -1317,8 +1380,34 @@ class BenchmarkingApp:
                 print("No tool selected for correctness test.")
                 return False
 
-            self.purge_bucket()
             _bucket = self.get_bucket_name()
+            download_dir = self.download_base_dir / _bucket
+
+            if self.dry_run:
+                print(f"[DRY-RUN] Purging bucket '{_bucket}'...")
+                print(f"[DRY-RUN] Uploading '{dataset_key}' ('{source_path}') with {tool} to bucket '{_bucket}'...")
+                print(f"[DRY-RUN] Downloading from bucket '{_bucket}' with {tool} into '{download_dir}'...")
+                print(f"[DRY-RUN] Comparing source '{source_path}' with '{download_dir}' (mtime: {mtime_comparison})...")
+                print("\n[DRY-RUN] Correctness test simulation completed successfully.")
+                repro_cmd = self.generate_reproduction_command(
+                    mode="correctness",
+                    tools=selected_tools,
+                    tests=selected_tests,
+                    warmup=0,
+                    runs=0,
+                    staging_dir=None,
+                    timeout=None,
+                    rust_param_sets=[],
+                    include_default_rust=True,
+                    snowcopy_param_sets=[],
+                    include_default_snowcopy=True,
+                    mtime_comparison=mtime_comparison,
+                    dry_run=True,
+                )
+                print(f"\nReproduction Command:\n\n```bash\n{repro_cmd}\n```\n")
+                return True
+
+            self.purge_bucket()
             print(f"Uploading '{dataset_key}' with {tool} to bucket {_bucket}...")
             try:
                 import time
@@ -1343,7 +1432,6 @@ class BenchmarkingApp:
             except Exception:
                 pass
 
-            download_dir = self.download_base_dir / _bucket
             try:
                 if download_dir.exists():
                     shutil.rmtree(download_dir)
@@ -1455,6 +1543,26 @@ class BenchmarkingApp:
                 ):
                     all_successful = False
 
+            if self.dry_run:
+                repro_cmd = self.generate_reproduction_command(
+                    mode=mode,
+                    tools=selected_tools,
+                    tests=selected_tests,
+                    warmup=warmup,
+                    runs=runs,
+                    staging_dir=self.upload_staging_dir,
+                    timeout=self.max_runtime_seconds,
+                    rust_param_sets=self.snowplow_rust_param_sets,
+                    include_default_rust=self.include_default_snowplow_rust,
+                    snowcopy_param_sets=getattr(self, "snowcopy_param_sets", []),
+                    include_default_snowcopy=getattr(self, "include_default_snowcopy", True),
+                    mtime_comparison=False,
+                    dry_run=True,
+                )
+                print("\n[DRY-RUN] Benchmark simulation completed successfully.")
+                print(f"\nReproduction Command:\n\n```bash\n{repro_cmd}\n```\n")
+                return True
+
             self.write_summary_report(
                 run_reports_dir,
                 mode=mode,
@@ -1479,6 +1587,9 @@ class BenchmarkingApp:
 
     def run_interactive(self, parsed_args: argparse.Namespace) -> int:
         """Run the interactive questionnaire workflow, prompting only for missing parameters."""
+        if getattr(parsed_args, "dry_run", False):
+            self.dry_run = True
+
         if parsed_args.config_file:
             self.config_file = Path(parsed_args.config_file)
         if not self.load_config():
@@ -1495,7 +1606,14 @@ class BenchmarkingApp:
                 self.config['bucket_suffix'] = parsed_args.bucket_suffix.strip().lower()
 
             if not (self.config.get('s3_access_key') and self.config.get('s3_secret_key') and self.config.get('s3_url')):
-                self.prompt_config()
+                if not self.dry_run:
+                    self.prompt_config()
+                else:
+                    self.config.setdefault('s3_access_key', 'dryrun_access_key')
+                    self.config.setdefault('s3_secret_key', 'dryrun_secret_key')
+                    self.config.setdefault('s3_url', 'https://s3.example.com')
+                    self.config.setdefault('s3_region', 'us-east-1')
+                    self.config.setdefault('bucket_suffix', 'dryrun')
         else:
             if parsed_args.s3_access_key:
                 self.config['s3_access_key'] = parsed_args.s3_access_key
@@ -1508,12 +1626,16 @@ class BenchmarkingApp:
             if parsed_args.bucket_suffix:
                 self.config['bucket_suffix'] = parsed_args.bucket_suffix.strip().lower()
 
-        self.ensure_bucket_suffix()
+        if self.dry_run and not self.config.get('bucket_suffix'):
+            self.config['bucket_suffix'] = 'dryrun'
+        else:
+            self.ensure_bucket_suffix()
+
         self.setup_tools()
         self.check_snowplow_tools(prompt_user=False)
         self.configure_tools()
         # Generate any pre-configured / selected datasets if defined
-        if self.config.get("datasets_selected"):
+        if self.config.get("datasets_selected") and not self.dry_run:
             try:
                 self.ensure_selected_datasets(specific_datasets=self.config.get("datasets_selected"), allow_prompt=False)
             except Exception as e:
@@ -1540,8 +1662,11 @@ class BenchmarkingApp:
                 print("\nFetching buckets (this may take a few seconds)...")
                 buckets = self.list_buckets()
                 if not buckets:
-                    print("No buckets detected or unable to list buckets via rclone. Please ensure credentials are correct.")
-                    return 1
+                    if self.dry_run:
+                        buckets = ["dryrun-bucket"]
+                    else:
+                        print("No buckets detected or unable to list buckets via rclone. Please ensure credentials are correct.")
+                        return 1
                 choices = []
                 for b in sorted(buckets):
                     bytes_val, count_val = self.get_bucket_size(b)
@@ -1572,28 +1697,31 @@ class BenchmarkingApp:
 
             if parsed_args.download_dir:
                 base_dl = Path(parsed_args.download_dir).resolve()
-                try:
-                    base_dl.mkdir(parents=True, exist_ok=True)
-                except Exception as e:
-                    print(f"Failed to create base download folder '{base_dl}': {e}")
-                    return 1
+                if not self.dry_run:
+                    try:
+                        base_dl.mkdir(parents=True, exist_ok=True)
+                    except Exception as e:
+                        print(f"Failed to create base download folder '{base_dl}': {e}")
+                        return 1
                 for b in selected_buckets:
                     target = base_dl / b
-                    try:
-                        target.mkdir(parents=True, exist_ok=True)
-                    except Exception as e:
-                        print(f"Failed to create download folder '{target}': {e}")
-                        return 1
+                    if not self.dry_run:
+                        try:
+                            target.mkdir(parents=True, exist_ok=True)
+                        except Exception as e:
+                            print(f"Failed to create download folder '{target}': {e}")
+                            return 1
                     self._download_targets[b] = str(target)
                     tests_map[f"download_{b}"] = str(target)
             else:
                 for b in selected_buckets:
                     default_dir = (self.download_base_dir / b).absolute()
-                    try:
-                        default_dir.mkdir(parents=True, exist_ok=True)
-                    except Exception as e:
-                        print(f"Failed to create download directory '{default_dir}': {e}")
-                        return 1
+                    if not self.dry_run:
+                        try:
+                            default_dir.mkdir(parents=True, exist_ok=True)
+                        except Exception as e:
+                            print(f"Failed to create download directory '{default_dir}': {e}")
+                            return 1
                     self._download_targets[b] = str(default_dir)
                     tests_map[f"download_{b}"] = str(default_dir)
 
@@ -1611,18 +1739,20 @@ class BenchmarkingApp:
                     ).ask()
                     if base_dl:
                         base_path = Path(base_dl).absolute()
-                        try:
-                            base_path.mkdir(parents=True, exist_ok=True)
-                        except Exception as e:
-                            print(f"Failed to create base download folder '{base_path}': {e}")
-                            return 1
+                        if not self.dry_run:
+                            try:
+                                base_path.mkdir(parents=True, exist_ok=True)
+                            except Exception as e:
+                                print(f"Failed to create base download folder '{base_path}': {e}")
+                                return 1
                         for b in list(self._download_targets.keys()):
                             target = base_path / b
-                            try:
-                                target.mkdir(parents=True, exist_ok=True)
-                            except Exception as e:
-                                print(f"Failed to create download folder '{target}': {e}")
-                                return 1
+                            if not self.dry_run:
+                                try:
+                                    target.mkdir(parents=True, exist_ok=True)
+                                except Exception as e:
+                                    print(f"Failed to create download folder '{target}': {e}")
+                                    return 1
                             self._download_targets[b] = str(target)
                             tests_map[f"download_{b}"] = str(target)
 
@@ -1854,11 +1984,12 @@ class BenchmarkingApp:
             if self.operation_mode == "upload":
                 if parsed_args.staging_dir:
                     self.upload_staging_dir = Path(parsed_args.staging_dir).resolve()
-                    try:
-                        self.upload_staging_dir.mkdir(parents=True, exist_ok=True)
-                    except Exception as e:
-                        print(f"Error creating staging directory '{self.upload_staging_dir}': {e}")
-                        return 1
+                    if not self.dry_run:
+                        try:
+                            self.upload_staging_dir.mkdir(parents=True, exist_ok=True)
+                        except Exception as e:
+                            print(f"Error creating staging directory '{self.upload_staging_dir}': {e}")
+                            return 1
                 else:
                     try:
                         use_stage = questionary.confirm(
@@ -1882,11 +2013,12 @@ class BenchmarkingApp:
                         ).ask()
                         if stage_path_in:
                             stage_path = Path(stage_path_in).absolute()
-                            try:
-                                stage_path.mkdir(parents=True, exist_ok=True)
-                            except Exception as e:
-                                print(f"Failed to create staging folder '{stage_path}': {e}")
-                                return 1
+                            if not self.dry_run:
+                                try:
+                                    stage_path.mkdir(parents=True, exist_ok=True)
+                                except Exception as e:
+                                    print(f"Failed to create staging folder '{stage_path}': {e}")
+                                    return 1
                             self.upload_staging_dir = stage_path
 
         if self.operation_mode == "correctness":
@@ -1949,6 +2081,9 @@ class BenchmarkingApp:
 
     def run_non_interactive(self, parsed_args: argparse.Namespace) -> int:
         """Run the benchmarking suite non-interactively using CLI arguments."""
+        if getattr(parsed_args, "dry_run", False):
+            self.dry_run = True
+
         if parsed_args.config_file:
             self.config_file = Path(parsed_args.config_file)
         self.load_config()
@@ -1967,16 +2102,25 @@ class BenchmarkingApp:
 
         # Validate S3 config
         if not (self.config.get('s3_access_key') and self.config.get('s3_secret_key') and self.config.get('s3_url')):
-            print("Error: S3 configuration missing. Please provide S3 credentials via bench_config.json or CLI options (--s3-access-key, --s3-secret-key, --s3-url).")
-            return 1
+            if not self.dry_run:
+                print("Error: S3 configuration missing. Please provide S3 credentials via bench_config.json or CLI options (--s3-access-key, --s3-secret-key, --s3-url).")
+                return 1
+            else:
+                self.config.setdefault('s3_access_key', 'dryrun_access_key')
+                self.config.setdefault('s3_secret_key', 'dryrun_secret_key')
+                self.config.setdefault('s3_url', 'https://s3.example.com')
+                self.config.setdefault('s3_region', 'us-east-1')
 
         if not self.config.get('bucket_suffix'):
-            import secrets
-            self.config['bucket_suffix'] = secrets.token_hex(3)
-            try:
-                self.save_config()
-            except Exception:
-                pass
+            if self.dry_run:
+                self.config['bucket_suffix'] = 'dryrun'
+            else:
+                import secrets
+                self.config['bucket_suffix'] = secrets.token_hex(3)
+                try:
+                    self.save_config()
+                except Exception:
+                    pass
 
         self.setup_tools()
         self.check_snowplow_tools(prompt_user=False)
@@ -2070,11 +2214,12 @@ class BenchmarkingApp:
 
             if parsed_args.staging_dir:
                 self.upload_staging_dir = Path(parsed_args.staging_dir).resolve()
-                try:
-                    self.upload_staging_dir.mkdir(parents=True, exist_ok=True)
-                except Exception as e:
-                    print(f"Error creating staging directory '{self.upload_staging_dir}': {e}")
-                    return 1
+                if not self.dry_run:
+                    try:
+                        self.upload_staging_dir.mkdir(parents=True, exist_ok=True)
+                    except Exception as e:
+                        print(f"Error creating staging directory '{self.upload_staging_dir}': {e}")
+                        return 1
             else:
                 self.upload_staging_dir = None
 
@@ -2087,19 +2232,23 @@ class BenchmarkingApp:
             else:
                 buckets = self.list_buckets()
                 if not buckets:
-                    print("Error: No buckets detected or unable to list buckets via rclone.")
-                    return 1
+                    if self.dry_run:
+                        buckets = ["dryrun-bucket"]
+                    else:
+                        print("Error: No buckets detected or unable to list buckets via rclone.")
+                        return 1
                 selected_buckets = sorted(buckets)
 
             base_dl = Path(parsed_args.download_dir).resolve() if parsed_args.download_dir else self.download_base_dir
             self._download_targets = {}
             for b in selected_buckets:
                 target = base_dl / b
-                try:
-                    target.mkdir(parents=True, exist_ok=True)
-                except Exception as e:
-                    print(f"Error creating download folder '{target}': {e}")
-                    return 1
+                if not self.dry_run:
+                    try:
+                        target.mkdir(parents=True, exist_ok=True)
+                    except Exception as e:
+                        print(f"Error creating download folder '{target}': {e}")
+                        return 1
                 self._download_targets[b] = str(target)
                 tests_map[f"download_{b}"] = str(target)
             selected_tests = list(tests_map.keys())
@@ -2134,6 +2283,9 @@ class BenchmarkingApp:
         except SystemExit as e:
             return int(e.code) if isinstance(e.code, int) else 0
 
+        if getattr(parsed_args, "dry_run", False):
+            self.dry_run = True
+
         try:
             if is_non_interactive(parsed_args):
                 return self.run_non_interactive(parsed_args)
@@ -2162,7 +2314,8 @@ class BenchmarkingApp:
         return self.tools_paths.get(tool_value)
 
     def run_benchmark(self, test_name, source, tools, warmup, runs, report_dir, mode, bucket=None):
-        print(f"\n--- Running Benchmark: {test_name} ---")
+        if not self.dry_run:
+            print(f"\n--- Running Benchmark: {test_name} ---")
         
         commands = []
         # Commands should be strings for hyperfine
@@ -2259,22 +2412,23 @@ class BenchmarkingApp:
                     print(f"Info: {tool} does not support download mode; skipping for download.")
 
         # Hyperfine command
-        report_md = report_dir / f"{test_name}.md"
-        report_json = report_dir / f"{test_name}.json"
+        report_md = (report_dir / f"{test_name}.md") if report_dir else Path(f"{test_name}.md")
+        report_json = (report_dir / f"{test_name}.json") if report_dir else Path(f"{test_name}.json")
         
         # Configure prepare/cleanup per mode
         if mode == "upload":
             if self.upload_staging_dir is not None:
                 # Stage once per test-selection (not per run). Do this immediately before hyperfine.
                 one_time_stage_cmd = self.build_prepare_upload_cmd(source, str(self.upload_staging_dir), "")
-                if self.os_type == "Windows":
-                    # Run via powershell to support the '&' operator and quoted paths
-                    stage_result = subprocess.run(['powershell', '-NoProfile', '-Command', one_time_stage_cmd], env=self.env)
-                else:
-                    stage_result = subprocess.run(one_time_stage_cmd, shell=True, env=self.env)
-                if stage_result.returncode != 0:
-                    print("Error: one-time staging failed; aborting this test.")
-                    return False
+                if not self.dry_run:
+                    if self.os_type == "Windows":
+                        # Run via powershell to support the '&' operator and quoted paths
+                        stage_result = subprocess.run(['powershell', '-NoProfile', '-Command', one_time_stage_cmd], env=self.env)
+                    else:
+                        stage_result = subprocess.run(one_time_stage_cmd, shell=True, env=self.env)
+                    if stage_result.returncode != 0:
+                        print("Error: one-time staging failed; aborting this test.")
+                        return False
                 # No per-run prepare for upload mode; keep cleanup after the whole benchmark
                 prepare_cmd = None
                 cleanup_cmd = self.build_cleanup_dir_cmd(str(self.upload_staging_dir))
@@ -2288,7 +2442,7 @@ class BenchmarkingApp:
             cleanup_cmd = self.build_cleanup_dir_cmd(source)
 
         hyperfine_cmd = [
-            self.tools_paths['hyperfine'],
+            self.tools_paths.get('hyperfine', 'hyperfine'),
             "-i",  # ignore command failures so benchmark can continue and reports are still generated
             "--warmup", str(warmup),
             "--runs", str(runs),
@@ -2308,6 +2462,20 @@ class BenchmarkingApp:
         final_commands = [self._apply_linux_timeout_to_command(c) for c in commands]
 
         hyperfine_cmd += final_commands
+
+        if self.dry_run:
+            print(f"\n--- [DRY-RUN] Simulating Benchmark: {test_name} ---")
+            print(f"[DRY-RUN] Target bucket: {bucket}")
+            if mode == "upload" and self.upload_staging_dir is not None:
+                print(f"[DRY-RUN] Staging command: {one_time_stage_cmd}")
+            if prepare_cmd:
+                print(f"[DRY-RUN] Prepare command: {prepare_cmd}")
+            for c in final_commands:
+                print(f"[DRY-RUN] Benchmark command: {c}")
+            if cleanup_cmd:
+                print(f"[DRY-RUN] Cleanup command: {cleanup_cmd}")
+            print(f"[DRY-RUN] Hyperfine execution: {' '.join(hyperfine_cmd)}")
+            return True
 
         try:
             result = subprocess.run(hyperfine_cmd, env=self.env)
@@ -2855,6 +3023,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="interactive",
         default=False,
         help="Force interactive flow.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        dest="dry_run",
+        default=False,
+        help="Simulate execution without modifying S3, running tools, downloading binaries, or writing reports.",
     )
     return parser
 

@@ -131,6 +131,8 @@ You can run benchmarks non-interactively by providing arguments directly:
   `python run_snowbench.py --mode download --tools rclone s5cmd --buckets my-bucket`
 - Correctness verification:
   `python run_snowbench.py --mode correctness --tools snowplowRust --tests s3_testdata1 --mtime`
+- Dry-run simulation (no S3 operations or report files created):
+  `python run_snowbench.py --mode upload --tools rclone s5cmd --tests s3_testdata1 --warmup 1 --runs 2 --dry-run`
 
 ## What the script is doing (high level)
 

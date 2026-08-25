@@ -61,6 +61,7 @@ After extraction (either by running deploy_script.py or receiving an already-ext
   - `python run_snowbench.py --mode upload --tools rclone s5cmd --tests s3_testdata1 s3_testdata2 --warmup 3 --runs 10`
   - `python run_snowbench.py --mode download --tools rclone s5cmd --buckets my-bucket`
   - `python run_snowbench.py --mode correctness --tools snowplowRust --tests s3_testdata1 --mtime`
+  - Append `--dry-run` to any interactive or non-interactive run to simulate execution without touching S3 or writing reports.
 
 Reports & Reproduction
 - Reports are written under `reports/<timestamp>/`.

@@ -63,6 +63,7 @@ class BenchmarkingApp:
         self.config_file = Path(config_file) if config_file else CONFIG_FILE
         self.config = {}
         self.os_type = platform.system()
+        self.env = os.environ.copy()
         self.tools_paths = {}
         # Optional: per-program timeout (Linux only)
         self.max_runtime_seconds: int | None = None
@@ -292,6 +293,7 @@ class BenchmarkingApp:
                 if tool_key not in self.tools_paths:
                     ext = ".exe" if self.os_type == "Windows" else ""
                     self.tools_paths[tool_key] = str((TOOLS_DIR / f"{tool_key}{ext}").resolve())
+            self._register_rclone_variants()
             return
 
         TOOLS_DIR.mkdir(exist_ok=True)
@@ -311,6 +313,23 @@ class BenchmarkingApp:
             print(f"\nError: Mandatory tools are missing: {', '.join(mandatory_missing)}")
             print("Please ensure they can be downloaded or are present in the 'tools' folder.")
             sys.exit(1)
+
+        self._register_rclone_variants()
+
+    def _register_rclone_variants(self):
+        rclone_path = self.tools_paths.get("rclone")
+        if not rclone_path:
+            return
+        self.tools_variants["rclone"] = [
+            {"value": "rcloneVanilla", "path": rclone_path, "filename": "Vanilla", "title": "rclone — Vanilla"},
+            {"value": "rcloneConcurrency", "path": rclone_path, "filename": "Concurrency", "title": "rclone — Concurrency"},
+        ]
+        self.tool_value_to_path["rcloneVanilla"] = rclone_path
+        self.tool_value_to_path["rcloneConcurrency"] = rclone_path
+        self.tool_value_to_base["rcloneVanilla"] = "rclone"
+        self.tool_value_to_base["rcloneConcurrency"] = "rclone"
+        self.tool_display_names["rcloneVanilla"] = "rcloneVanilla"
+        self.tool_display_names["rcloneConcurrency"] = "rcloneConcurrency"
 
     def find_executable(self, search_dir, name):
         if not search_dir: return None
@@ -1154,19 +1173,27 @@ class BenchmarkingApp:
 
     def normalize_tool_name(self, name: str) -> str | None:
         """Resolve a user-provided tool string to a registered tool key or variant value."""
+        self._register_rclone_variants()
         clean = name.strip()
         if clean in self.tools_paths or clean in self.tool_value_to_path:
             return clean
+        clean_norm = clean.lower().replace("-", "").replace("_", "").replace(" ", "")
+        if clean_norm in ("rclonevanilla", "vanillarclone", "rclonev"):
+            return "rcloneVanilla"
+        if clean_norm in ("rcloneconcurrency", "rcloneconcurrent", "concurrencyrclone", "rclonec"):
+            return "rcloneConcurrency"
         all_bases = ["rclone", "s5cmd", "snowplowGo", "snowplowRust", "snowplowJava", "snowcopy"]
         for b in all_bases:
             if clean.lower() == b.lower():
                 if b in self.tools_variants and self.tools_variants[b]:
+                    if b == "rclone":
+                        return "rclone"
                     return self.tools_variants[b][0]["value"]
                 elif b in self.tools_paths:
                     return b
         for base, variants in self.tools_variants.items():
             for v in variants:
-                if clean.lower() == v["filename"].lower() or clean.lower() == v["value"].lower():
+                if clean.lower() in (v["filename"].lower(), v["value"].lower(), v.get("title", "").lower()):
                     return v["value"]
         return None
 
@@ -1194,9 +1221,12 @@ class BenchmarkingApp:
             if t in self.tool_value_to_path:
                 base = self.resolve_base(t)
                 variants = self.tools_variants.get(base, [])
-                matched_fn = next((v["filename"] for v in variants if v["value"] == t), None)
-                fn = self.tool_display_names.get(base, t)
-                tool_names.append(matched_fn or fn)
+                if base == "rclone":
+                    tool_names.append(t)
+                else:
+                    matched_fn = next((v["filename"] for v in variants if v["value"] == t), None)
+                    fn = self.tool_display_names.get(base, t)
+                    tool_names.append(matched_fn or fn)
             else:
                 tool_names.append(t)
 
@@ -1777,11 +1807,12 @@ class BenchmarkingApp:
             if "snowcopy" in self.tools_paths: available_tools.append("snowcopy")
 
         def _expand_variants(keys):
+            self._register_rclone_variants()
             items = []
             for k in keys:
-                if k in ("snowplowGo", "snowplowRust", "snowplowJava", "snowcopy") and self.tools_variants.get(k):
+                if k in ("snowplowGo", "snowplowRust", "snowplowJava", "snowcopy", "rclone") and self.tools_variants.get(k):
                     for v in self.tools_variants[k]:
-                        title = f"{k} — {v['filename']}"
+                        title = v.get("title") or f"{k} — {v['filename']}"
                         try:
                             items.append(questionary.Choice(title=title, value=v["value"]))
                         except Exception:
@@ -2299,18 +2330,25 @@ class BenchmarkingApp:
     def resolve_base(self, tool_value: str) -> str:
         """Return the logical base tool for a selected value.
 
-        If the value corresponds to a specific SnowPlow variant, map to its base (e.g., 'snowplowGo').
+        If the value corresponds to a specific SnowPlow or rclone variant, map to its base (e.g., 'snowplowGo', 'rclone').
         Otherwise, return the value itself (e.g., 'rclone', 's5cmd').
         """
-        return self.tool_value_to_base.get(tool_value, tool_value)
+        if tool_value in self.tool_value_to_base:
+            return self.tool_value_to_base[tool_value]
+        if "rclone" in tool_value.lower():
+            return "rclone"
+        return tool_value
 
     def resolve_path(self, tool_value: str) -> str | None:
         """Return the absolute path to the executable/JAR for the selected tool value.
 
-        For SnowPlow variants, use the mapped path. For non-variants, fall back to tools_paths.
+        For SnowPlow variants and rclone, use the mapped path. For non-variants, fall back to tools_paths.
         """
         if tool_value in self.tool_value_to_path:
             return self.tool_value_to_path[tool_value]
+        base = self.resolve_base(tool_value)
+        if base in self.tools_paths:
+            return self.tools_paths[base]
         return self.tools_paths.get(tool_value)
 
     def run_benchmark(self, test_name, source, tools, warmup, runs, report_dir, mode, bucket=None):
@@ -2357,7 +2395,11 @@ class BenchmarkingApp:
                         raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp --concurrency 50 "{effective_source}" s3://{bucket}'
                     commands.append(raw)
                 elif base == "rclone":
-                    raw = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}'
+                    is_vanilla = (tool == "rcloneVanilla" or tool == "rclone-vanilla" or "vanilla" in tool.lower())
+                    if is_vanilla:
+                        raw = f'"{resolved_path}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}'
+                    else:
+                        raw = f'"{resolved_path}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}'
                     if self.os_type == "Windows":
                         raw = "& " + raw
                     commands.append(raw)
@@ -2398,7 +2440,11 @@ class BenchmarkingApp:
                         raw = "& " + raw
                     commands.append(raw)
                 elif base == "rclone":
-                    raw = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50'
+                    is_vanilla = (tool == "rcloneVanilla" or tool == "rclone-vanilla" or "vanilla" in tool.lower())
+                    if is_vanilla:
+                        raw = f'"{resolved_path}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 40'
+                    else:
+                        raw = f'"{resolved_path}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50'
                     if self.os_type == "Windows":
                         raw = "& " + raw
                     commands.append(raw)
@@ -2554,7 +2600,11 @@ class BenchmarkingApp:
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "rclone":
-                cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}'
+                is_vanilla = (tool == "rcloneVanilla" or tool == "rclone-vanilla" or "vanilla" in tool.lower())
+                if is_vanilla:
+                    cmd = f'"{resolved_path}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}'
+                else:
+                    cmd = f'"{resolved_path}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "snowcopy":
@@ -2586,7 +2636,11 @@ class BenchmarkingApp:
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "rclone":
-                cmd = f'"{self.tools_paths[tool]}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 40'
+                is_vanilla = (tool == "rcloneVanilla" or tool == "rclone-vanilla" or "vanilla" in tool.lower())
+                if is_vanilla:
+                    cmd = f'"{resolved_path}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 40'
+                else:
+                    cmd = f'"{resolved_path}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "snowcopy":
@@ -2874,7 +2928,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         dest="tools",
         default=None,
-        help="One or more tools to benchmark (e.g., rclone, s5cmd, snowplowGo, snowplowRust, snowplowJava, snowcopy, or variant filenames).",
+        help="One or more tools to benchmark (e.g., rclone, rcloneVanilla, rcloneConcurrency, s5cmd, snowplowGo, snowplowRust, snowplowJava, snowcopy, or variant filenames).",
     )
     parser.add_argument(
         "--tests", "--test", "--datasets", "--dataset",

@@ -771,6 +771,127 @@ class TestSnowbenchCLI(unittest.TestCase):
             after_items = set(temp_base.iterdir())
             self.assertEqual(initial_items, after_items)
 
+    def test_rclone_variants_normalization(self):
+        """Test normalization of rclone flavour names."""
+        app = BenchmarkingApp()
+        app.tools_paths["rclone"] = "/path/to/rclone"
+
+        self.assertEqual(app.normalize_tool_name("rcloneVanilla"), "rcloneVanilla")
+        self.assertEqual(app.normalize_tool_name("rclone-vanilla"), "rcloneVanilla")
+        self.assertEqual(app.normalize_tool_name("rclone_vanilla"), "rcloneVanilla")
+        self.assertEqual(app.normalize_tool_name("rcloneConcurrency"), "rcloneConcurrency")
+        self.assertEqual(app.normalize_tool_name("rclone-concurrency"), "rcloneConcurrency")
+        self.assertEqual(app.normalize_tool_name("rclone_concurrency"), "rcloneConcurrency")
+        self.assertEqual(app.normalize_tool_name("rclone"), "rclone")
+
+    def test_rclone_variants_benchmark_commands(self):
+        """Verify distinct command parameters for rcloneVanilla vs rcloneConcurrency / rclone."""
+        app = BenchmarkingApp()
+        app.tools_paths["rclone"] = "/path/to/rclone"
+        app.rclone_config_path = "/path/to/rclone.conf"
+        app.os_type = "Linux"
+
+        with patch("subprocess.run") as mock_subproc:
+            mock_subproc.return_value.returncode = 0
+
+            # Upload benchmark
+            app.run_benchmark(
+                test_name="test_upload",
+                source="/tmp/src",
+                tools=["rcloneVanilla", "rcloneConcurrency"],
+                warmup=0,
+                runs=1,
+                report_dir=Path("/tmp"),
+                mode="upload",
+                bucket="test-bucket"
+            )
+
+            cmd_args = mock_subproc.call_args[0][0]
+            # Verify vanilla command parameters
+            vanilla_cmd = next(c for c in cmd_args if "--transfers 40" in c)
+            self.assertIn("--s3-upload-concurrency 50", vanilla_cmd)
+            self.assertNotIn("--s3-disable-checksum", vanilla_cmd)
+            self.assertNotIn("--s3-disable-http2", vanilla_cmd)
+            self.assertNotIn("--multi-thread-streams", vanilla_cmd)
+
+            # Verify concurrency command parameters
+            concurrent_cmd = next(c for c in cmd_args if "--s3-disable-checksum" in c)
+            self.assertIn("--transfers 50", concurrent_cmd)
+            self.assertIn("--s3-upload-concurrency 50", concurrent_cmd)
+            self.assertIn("--s3-disable-http2", concurrent_cmd)
+            self.assertIn("--multi-thread-streams 50", concurrent_cmd)
+
+            # Download benchmark
+            mock_subproc.reset_mock()
+            app.run_benchmark(
+                test_name="test_download",
+                source="/tmp/dst",
+                tools=["rcloneVanilla", "rcloneConcurrency"],
+                warmup=0,
+                runs=1,
+                report_dir=Path("/tmp"),
+                mode="download",
+                bucket="test-bucket"
+            )
+
+            dl_cmd_args = mock_subproc.call_args[0][0]
+            dl_vanilla = next(c for c in dl_cmd_args if "--transfers 40" in c)
+            self.assertNotIn("--s3-disable-http2", dl_vanilla)
+            self.assertNotIn("--multi-thread-streams", dl_vanilla)
+
+            dl_concurrent = next(c for c in dl_cmd_args if "--multi-thread-streams 50" in c)
+            self.assertIn("--transfers 50", dl_concurrent)
+            self.assertIn("--s3-disable-http2", dl_concurrent)
+
+    def test_rclone_variants_reproduction_command(self):
+        """Verify reproduction command preserves rcloneVanilla and rcloneConcurrency tool names."""
+        app = BenchmarkingApp()
+        app.tools_paths["rclone"] = "/path/to/rclone"
+        app._register_rclone_variants()
+
+        cmd = app.generate_reproduction_command(
+            mode="upload",
+            tools=["rcloneVanilla", "rcloneConcurrency"],
+            tests=["s3_testdata1"],
+            warmup=1,
+            runs=3,
+        )
+
+        self.assertIn("--tools rcloneVanilla rcloneConcurrency", cmd)
+
+    def test_rclone_variants_single_exec(self):
+        """Verify exec_single_upload and exec_single_download with rclone flavours."""
+        app = BenchmarkingApp()
+        app.tools_paths["rclone"] = "/path/to/rclone"
+        app.rclone_config_path = "/path/to/rclone.conf"
+
+        with patch.object(app, "_run_with_cred_retry") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+
+            # Single upload with vanilla
+            app.exec_single_upload("rcloneVanilla", "/tmp/src", "test-bucket")
+            cmd_vanilla_up = mock_run.call_args[0][0]
+            self.assertIn("--transfers 40", cmd_vanilla_up)
+            self.assertNotIn("--s3-disable-checksum", cmd_vanilla_up)
+
+            # Single upload with concurrency
+            app.exec_single_upload("rcloneConcurrency", "/tmp/src", "test-bucket")
+            cmd_concurrent_up = mock_run.call_args[0][0]
+            self.assertIn("--transfers 50", cmd_concurrent_up)
+            self.assertIn("--s3-disable-checksum", cmd_concurrent_up)
+
+            # Single download with vanilla
+            app.exec_single_download("rcloneVanilla", "test-bucket", "/tmp/dst")
+            cmd_vanilla_dl = mock_run.call_args[0][0]
+            self.assertIn("--transfers 40", cmd_vanilla_dl)
+            self.assertNotIn("--s3-disable-http2", cmd_vanilla_dl)
+
+            # Single download with concurrency
+            app.exec_single_download("rcloneConcurrency", "test-bucket", "/tmp/dst")
+            cmd_concurrent_dl = mock_run.call_args[0][0]
+            self.assertIn("--transfers 50", cmd_concurrent_dl)
+            self.assertIn("--s3-disable-http2", cmd_concurrent_dl)
+
 
 if __name__ == "__main__":
     unittest.main()

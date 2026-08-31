@@ -7,6 +7,8 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).parent
 PACKAGE_DIR = ROOT_DIR / "snowbench"
+if not PACKAGE_DIR.exists() and (ROOT_DIR / "snowBench").exists():
+    PACKAGE_DIR = ROOT_DIR / "snowBench"
 OUT_FILE = ROOT_DIR / "deploy_script.py"
 
 
@@ -117,7 +119,20 @@ You can also run it from **any working directory** by calling the launcher via a
 Notes:
 
 - Your S3 config is saved in `bench_config.json`, so you will **not** be prompted again unless you delete that file.
-- Reports are saved under `reports/<timestamp>/` as `<test>.md` and `<test>.json`.
+- Reports are saved under `reports/<timestamp>/` as `<test>.md` and `<test>.json`, alongside a top-level `summary.md` with the reproduction command.
+
+## Non-interactive flow (CLI arguments)
+
+You can run benchmarks non-interactively by providing arguments directly:
+
+- Upload benchmark:
+  `python run_snowbench.py --mode upload --tools rclone s5cmd --tests s3_testdata1 s3_testdata2 --warmup 3 --runs 10`
+- Download benchmark:
+  `python run_snowbench.py --mode download --tools rclone s5cmd --buckets my-bucket`
+- Correctness verification:
+  `python run_snowbench.py --mode correctness --tools snowplowRust --tests s3_testdata1 --mtime`
+- Dry-run simulation (no S3 operations or report files created):
+  `python run_snowbench.py --mode upload --tools rclone s5cmd --tests s3_testdata1 --warmup 1 --runs 2 --dry-run`
 
 ## What the script is doing (high level)
 
@@ -207,13 +222,17 @@ from pathlib import Path
 
 
 def main() -> int:
-    root = Path(__file__).resolve().parent
-    sys.path.insert(0, str(root))
-    os.chdir(root)
-    # Forward all args to the Snowbench app.
-    sys.argv = ["snowbench"] + sys.argv[1:]
-    runpy.run_module("snowbench", run_name="__main__")
-    return 0
+    try:
+        root = Path(__file__).resolve().parent
+        sys.path.insert(0, str(root))
+        os.chdir(root)
+        # Forward all args to the Snowbench app.
+        sys.argv = ["snowbench"] + sys.argv[1:]
+        runpy.run_module("snowbench", run_name="__main__")
+        return 0
+    except KeyboardInterrupt:
+        print("\\nCancelled by user\\n")
+        return 1
 
 
 if __name__ == "__main__":
@@ -231,11 +250,15 @@ if __name__ == "__main__":
 
 
 def run_benchmark(extracted_root: Path, argv: list[str]) -> None:
-    extracted_root = Path(extracted_root).absolute()
-    sys.path.insert(0, str(extracted_root))
-    os.chdir(extracted_root)
-    sys.argv = ["snowbench"] + argv
-    runpy.run_module("snowbench", run_name="__main__")
+    try:
+        extracted_root = Path(extracted_root).absolute()
+        sys.path.insert(0, str(extracted_root))
+        os.chdir(extracted_root)
+        sys.argv = ["snowbench"] + argv
+        runpy.run_module("snowbench", run_name="__main__")
+    except KeyboardInterrupt:
+        print("\\nCancelled by user\\n")
+        sys.exit(1)
 
 
 def main() -> int:
@@ -290,7 +313,10 @@ def build_payload_b64() -> str:
     ) as zf:
         for p in PACKAGE_DIR.rglob("*"):
             if p.is_file():
-                zf.write(p, p.relative_to(ROOT_DIR).as_posix())
+                rel = p.relative_to(ROOT_DIR).as_posix()
+                if rel.startswith("snowBench/"):
+                    rel = "snowbench/" + rel[len("snowBench/"):]
+                zf.write(p, rel)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return "\n".join(textwrap.wrap(b64, 120))
 

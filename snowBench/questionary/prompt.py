@@ -78,7 +78,7 @@ def prompt(
         return unsafe_prompt(questions, answers, patch_stdout, true_color, **kwargs)
     except KeyboardInterrupt:
         print(kbi_msg)
-        return {}
+        sys.exit(1)
 
 
 def unsafe_prompt(

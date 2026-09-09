@@ -892,6 +892,103 @@ class TestSnowbenchCLI(unittest.TestCase):
             self.assertIn("--transfers 50", cmd_concurrent_dl)
             self.assertIn("--s3-disable-http2", cmd_concurrent_dl)
 
+    def test_snowcopy_benchmark_and_single_exec_commands(self):
+        """Verify explicit 'cp' command is used in snowcopy upload and download operations."""
+        app = BenchmarkingApp()
+        app.tools_paths["snowcopy"] = "/path/to/snowcopy"
+        app.os_type = "Linux"
+
+        with patch("subprocess.run") as mock_subproc:
+            mock_subproc.return_value.returncode = 0
+
+            # Upload benchmark
+            app.snowcopy_param_sets = ["--concurrency 50"]
+            app.include_default_snowcopy = True
+            app.run_benchmark(
+                test_name="test_snowcopy_upload",
+                source="/tmp/src",
+                tools=["snowcopy"],
+                warmup=0,
+                runs=1,
+                report_dir=Path("/tmp"),
+                mode="upload",
+                bucket="test-bucket"
+            )
+
+            cmd_args = mock_subproc.call_args[0][0]
+            default_cmd = next(c for c in cmd_args if 'cp "/tmp/src" lumio:test-bucket' in c)
+            self.assertIn('"/path/to/snowcopy"', default_cmd)
+            self.assertIn('--config', default_cmd)
+            param_cmd = next(c for c in cmd_args if 'cp --concurrency 50 "/tmp/src" lumio:test-bucket' in c)
+            self.assertIn('"/path/to/snowcopy"', param_cmd)
+
+            # Download benchmark
+            mock_subproc.reset_mock()
+            app.run_benchmark(
+                test_name="test_snowcopy_download",
+                source="/tmp/dst",
+                tools=["snowcopy"],
+                warmup=0,
+                runs=1,
+                report_dir=Path("/tmp"),
+                mode="download",
+                bucket="test-bucket"
+            )
+
+            dl_cmd_args = mock_subproc.call_args[0][0]
+            dl_cmd = next(c for c in dl_cmd_args if 'cp lumio:test-bucket "/tmp/dst"' in c)
+            self.assertIn('"/path/to/snowcopy"', dl_cmd)
+            self.assertIn('--config', dl_cmd)
+
+        with patch.object(app, "_run_with_cred_retry") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+
+            # Single upload
+            app.exec_single_upload("snowcopy", "/tmp/src", "test-bucket")
+            cmd_up = mock_run.call_args[0][0]
+            self.assertIn('cp "/tmp/src" lumio:test-bucket', cmd_up)
+
+            # Single download
+            app.exec_single_download("snowcopy", "test-bucket", "/tmp/dst")
+            cmd_dl = mock_run.call_args[0][0]
+            self.assertIn('cp lumio:test-bucket "/tmp/dst"', cmd_dl)
+
+    def test_purge_bucket_with_snowcopy(self):
+        """Verify purge_bucket uses snowcopy rm when snowcopy is available."""
+        app = BenchmarkingApp()
+        app.tools_paths["snowcopy"] = "/path/to/snowcopy"
+        app.tools_paths["rclone"] = "/path/to/rclone"
+        app.config["bucket_suffix"] = "testsuffix"
+
+        with patch.object(app, "_run_with_cred_retry") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            app.purge_bucket()
+
+            self.assertTrue(mock_run.called)
+            cmd_args = mock_run.call_args[0][0]
+            self.assertEqual(cmd_args[0], "/path/to/snowcopy")
+            self.assertIn("rm", cmd_args)
+            self.assertEqual(cmd_args[-1], f"lumio:{app.get_bucket_name()}")
+
+    def test_purge_bucket_fallback_to_rclone(self):
+        """Verify purge_bucket falls back to rclone purge when snowcopy is not available."""
+        app = BenchmarkingApp()
+        app.tools_paths["snowcopy"] = None
+        app.tools_paths["rclone"] = "/path/to/rclone"
+        app.rclone_config_path = "/path/to/rclone.conf"
+        app.config["bucket_suffix"] = "testsuffix"
+
+        with patch.object(app, "bucket_exists", return_value=True), \
+             patch.object(app, "_run_with_cred_retry") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            app.purge_bucket()
+
+            self.assertTrue(mock_run.called)
+            cmd_args = mock_run.call_args[0][0]
+            self.assertEqual(cmd_args[0], "/path/to/rclone")
+            self.assertIn("purge", cmd_args)
+            self.assertEqual(cmd_args[-1], f"lumio:{app.get_bucket_name()}")
+
 
 if __name__ == "__main__":
     unittest.main()

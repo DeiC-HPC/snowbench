@@ -787,7 +787,56 @@ class BenchmarkingApp:
             print(f"[DRY-RUN] Purging bucket {bucket}...")
             return
         print(f"Purging bucket {bucket}...")
-        rclone_bin = self.tools_paths.get('rclone')
+        snowcopy_bin = self.tools_paths.get('snowcopy') or (self.resolve_path('snowcopy') if hasattr(self, 'resolve_path') else None)
+        if snowcopy_bin:
+            config_path = SNOWCOPY_DIR / "config.json"
+            if not config_path.exists() and Path(snowcopy_bin).parent.joinpath("config.json").exists():
+                config_path = Path(snowcopy_bin).parent / "config.json"
+
+            result = self._run_with_cred_retry(
+                [
+                    snowcopy_bin,
+                    "--config", str(config_path),
+                    "rm", f"lumio:{bucket}",
+                ],
+                env=self.env,
+                capture_output=True,
+                text=True,
+            )
+
+            if result.returncode == 0:
+                return
+
+            combined = f"{result.stdout}\n{result.stderr}".lower()
+            if "nosuchbucket" in combined or "not found" in combined or "does not exist" in combined or "directory not found" in combined:
+                return
+
+            retry = self._run_with_cred_retry(
+                [
+                    snowcopy_bin,
+                    "--config", str(config_path),
+                    "rm", f"lumio:{bucket}",
+                ],
+                env=self.env,
+                capture_output=True,
+                text=True,
+            )
+
+            if retry.returncode == 0:
+                return
+
+            retry_combined = f"{retry.stdout}\n{retry.stderr}".lower()
+            if "nosuchbucket" in retry_combined or "not found" in retry_combined or "does not exist" in retry_combined or "directory not found" in retry_combined:
+                return
+
+            print("Warning: Failed to purge bucket. Details:")
+            if retry.stdout:
+                print(retry.stdout.strip())
+            if retry.stderr:
+                print(retry.stderr.strip())
+            return
+
+        rclone_bin = self.tools_paths.get('rclone') or (self.resolve_path('rclone') if hasattr(self, 'resolve_path') else None)
         if rclone_bin:
             # Avoid noisy 404/NoSuchBucket output by checking whether the bucket exists first.
             if not self.bucket_exists():
@@ -2409,12 +2458,12 @@ class BenchmarkingApp:
                     param_sets = getattr(self, 'snowcopy_param_sets', []) or []
                     include_default = getattr(self, 'include_default_snowcopy', True)
                     if not param_sets or include_default:
-                        raw = f'"{resolved_path}" --config "{config_path}" "{effective_source}" lumio:{bucket}'
+                        raw = f'"{resolved_path}" --config "{config_path}" cp "{effective_source}" lumio:{bucket}'
                         if self.os_type == "Windows":
                             raw = "& " + raw
                         commands.append(raw)
                     for extra in param_sets:
-                        raw = f'"{resolved_path}" --config "{config_path}" {extra} "{effective_source}" lumio:{bucket}'
+                        raw = f'"{resolved_path}" --config "{config_path}" cp {extra} "{effective_source}" lumio:{bucket}'
                         if self.os_type == "Windows":
                             raw = "& " + raw
                         commands.append(raw)
@@ -2450,7 +2499,7 @@ class BenchmarkingApp:
                     commands.append(raw)
                 elif base == "snowcopy":
                     config_path = SNOWCOPY_DIR / "config.json"
-                    raw = f'"{resolved_path}" --config "{config_path}" lumio:{bucket} "{source}"'
+                    raw = f'"{resolved_path}" --config "{config_path}" cp lumio:{bucket} "{source}"'
                     if self.os_type == "Windows":
                         raw = "& " + raw
                     commands.append(raw)
@@ -2609,7 +2658,7 @@ class BenchmarkingApp:
                 return result.returncode == 0
             elif base == "snowcopy":
                 config_path = SNOWCOPY_DIR / "config.json"
-                cmd = f'"{resolved_path}" --config "{config_path}" "{source}" lumio:{bucket}'
+                cmd = f'"{resolved_path}" --config "{config_path}" cp "{source}" lumio:{bucket}'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
         except Exception as e:
@@ -2645,7 +2694,7 @@ class BenchmarkingApp:
                 return result.returncode == 0
             elif base == "snowcopy":
                 config_path = SNOWCOPY_DIR / "config.json"
-                cmd = f'"{resolved_path}" --config "{config_path}" lumio:{bucket} "{dest_dir}"'
+                cmd = f'"{resolved_path}" --config "{config_path}" cp lumio:{bucket} "{dest_dir}"'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base in ("snowplowJava",):

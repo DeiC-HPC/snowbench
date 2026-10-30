@@ -45,8 +45,8 @@ HYPERFINE_URLS = {
     "Linux": "https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine-v1.19.0-x86_64-unknown-linux-musl.tar.gz"
 }
 RCLONE_URLS = {
-    "Windows": "https://downloads.rclone.org/v1.69.1/rclone-v1.69.1-windows-amd64.zip",
-    "Linux": "https://downloads.rclone.org/v1.69.1/rclone-v1.69.1-linux-amd64.zip"
+    "Windows": "https://downloads.rclone.org/v1.75.2/rclone-v1.75.2-windows-amd64.zip",
+    "Linux": "https://downloads.rclone.org/v1.75.2/rclone-v1.75.2-linux-amd64.zip"
 }
 S5CMD_URLS = {
     "Windows": "https://github.com/peak/s5cmd/releases/download/v2.2.2/s5cmd_2.2.2_Windows-64bit.zip",
@@ -224,8 +224,18 @@ class BenchmarkingApp:
             return None
 
         target_dir = TOOLS_DIR / name
+        # If target exists and version matches, reuse; otherwise refresh
         if target_dir.exists() and any(target_dir.iterdir()):
-            return target_dir
+            version_file = target_dir / ".version"
+            if version_file.exists():
+                try:
+                    recorded_url = version_file.read_text(encoding="utf-8").strip()
+                except Exception:
+                    recorded_url = ""
+                if recorded_url == url:
+                    return target_dir
+            # Version missing or different -> remove old
+            shutil.rmtree(target_dir, ignore_errors=True)
 
         target_dir.mkdir(exist_ok=True)
         print(f"Downloading {name} from {url}...")
@@ -257,12 +267,36 @@ class BenchmarkingApp:
             return None
         finally:
             if filename.exists(): filename.unlink()
-        
+        # Write version marker so future runs can detect outdated tool bundles
+        try:
+            (target_dir / ".version").write_text(url, encoding="utf-8")
+        except Exception:
+            pass
+
         return target_dir
 
     def ensure_tool(self, tool_key, urls, exe_name):
         # Try to use an already downloaded tool first
         tool_dir = TOOLS_DIR / tool_key
+        # If an existing tool_dir has a mismatched version marker, force refresh
+        url = urls.get(self.os_type)
+        if tool_dir.exists() and any(tool_dir.iterdir()):
+            version_file = tool_dir / ".version"
+            needs_refresh = False
+            if version_file.exists():
+                try:
+                    recorded_url = version_file.read_text(encoding="utf-8").strip()
+                except Exception:
+                    recorded_url = ""
+                if recorded_url != url:
+                    needs_refresh = True
+            else:
+                # No version marker means we cannot trust the contents when URLs bump
+                if tool_key == "rclone":
+                    needs_refresh = True
+            if needs_refresh:
+                shutil.rmtree(tool_dir, ignore_errors=True)
+
         exe_path = self.find_executable(tool_dir if tool_dir.exists() else None, exe_name)
         if exe_path:
             self.tools_paths[tool_key] = exe_path
@@ -320,16 +354,13 @@ class BenchmarkingApp:
         rclone_path = self.tools_paths.get("rclone")
         if not rclone_path:
             return
+        # Single rclone variant (concurrency-optimized). Legacy variants removed.
         self.tools_variants["rclone"] = [
-            {"value": "rcloneVanilla", "path": rclone_path, "filename": "Vanilla", "title": "rclone — Vanilla"},
-            {"value": "rcloneConcurrency", "path": rclone_path, "filename": "Concurrency", "title": "rclone — Concurrency"},
+            {"value": "rclone", "path": rclone_path, "filename": "rclone", "title": "rclone"},
         ]
-        self.tool_value_to_path["rcloneVanilla"] = rclone_path
-        self.tool_value_to_path["rcloneConcurrency"] = rclone_path
-        self.tool_value_to_base["rcloneVanilla"] = "rclone"
-        self.tool_value_to_base["rcloneConcurrency"] = "rclone"
-        self.tool_display_names["rcloneVanilla"] = "rcloneVanilla"
-        self.tool_display_names["rcloneConcurrency"] = "rcloneConcurrency"
+        self.tool_value_to_path["rclone"] = rclone_path
+        self.tool_value_to_base["rclone"] = "rclone"
+        self.tool_display_names["rclone"] = "rclone"
 
     def find_executable(self, search_dir, name):
         if not search_dir: return None
@@ -1227,16 +1258,17 @@ class BenchmarkingApp:
         if clean in self.tools_paths or clean in self.tool_value_to_path:
             return clean
         clean_norm = clean.lower().replace("-", "").replace("_", "").replace(" ", "")
+        # Error on any 'vanilla' rclone variant names
         if clean_norm in ("rclonevanilla", "vanillarclone", "rclonev"):
-            return "rcloneVanilla"
+            raise ValueError("rcloneVanilla is no longer supported. Use 'rclone' instead.")
+        # Map any legacy 'concurrency' rclone variant names to the single 'rclone'
         if clean_norm in ("rcloneconcurrency", "rcloneconcurrent", "concurrencyrclone", "rclonec"):
-            return "rcloneConcurrency"
+            return "rclone"
         all_bases = ["rclone", "s5cmd", "snowplowGo", "snowplowRust", "snowplowJava", "snowcopy"]
         for b in all_bases:
             if clean.lower() == b.lower():
                 if b in self.tools_variants and self.tools_variants[b]:
-                    if b == "rclone":
-                        return "rclone"
+                    # For rclone we have a single variant value equal to base
                     return self.tools_variants[b][0]["value"]
                 elif b in self.tools_paths:
                     return b
@@ -1254,7 +1286,6 @@ class BenchmarkingApp:
         warmup: int,
         runs: int,
         staging_dir: Path | None = None,
-        timeout: int | None = None,
         rust_param_sets: list[str] | None = None,
         include_default_rust: bool = True,
         snowcopy_param_sets: list[str] | None = None,
@@ -1306,8 +1337,7 @@ class BenchmarkingApp:
             parts.extend(["--warmup", str(warmup)])
             parts.extend(["--runs", str(runs)])
 
-        if timeout:
-            parts.extend(["--timeout", str(timeout)])
+        # Timeout option removed; no longer supported in reproduction command
 
         if rust_param_sets:
             for p in rust_param_sets:
@@ -1336,7 +1366,6 @@ class BenchmarkingApp:
         warmup: int,
         runs: int,
         staging_dir: Path | None = None,
-        timeout: int | None = None,
         rust_param_sets: list[str] | None = None,
         include_default_rust: bool = True,
         snowcopy_param_sets: list[str] | None = None,
@@ -1355,7 +1384,6 @@ class BenchmarkingApp:
             warmup=warmup,
             runs=runs,
             staging_dir=staging_dir,
-            timeout=timeout,
             rust_param_sets=rust_param_sets,
             include_default_rust=include_default_rust,
             snowcopy_param_sets=snowcopy_param_sets,
@@ -1378,8 +1406,6 @@ class BenchmarkingApp:
             lines.append(f"- **Benchmark Runs**: {runs}")
         if staging_dir:
             lines.append(f"- **Upload Staging Dir**: `{staging_dir}`")
-        if timeout:
-            lines.append(f"- **Max Runtime Timeout**: {timeout}s")
         if rust_param_sets:
             lines.append(f"- **SnowPlow Rust Extra Params**: {', '.join(f'`{p}`' for p in rust_param_sets)} (default run: {include_default_rust})")
         if snowcopy_param_sets:
@@ -1475,7 +1501,6 @@ class BenchmarkingApp:
                     warmup=0,
                     runs=0,
                     staging_dir=None,
-                    timeout=None,
                     rust_param_sets=[],
                     include_default_rust=True,
                     snowcopy_param_sets=[],
@@ -1585,7 +1610,6 @@ class BenchmarkingApp:
                 warmup=0,
                 runs=0,
                 staging_dir=None,
-                timeout=None,
                 rust_param_sets=[],
                 include_default_rust=True,
                 snowcopy_param_sets=[],
@@ -1630,7 +1654,6 @@ class BenchmarkingApp:
                     warmup=warmup,
                     runs=runs,
                     staging_dir=self.upload_staging_dir,
-                    timeout=self.max_runtime_seconds,
                     rust_param_sets=self.snowplow_rust_param_sets,
                     include_default_rust=self.include_default_snowplow_rust,
                     snowcopy_param_sets=getattr(self, "snowcopy_param_sets", []),
@@ -1650,7 +1673,6 @@ class BenchmarkingApp:
                 warmup=warmup,
                 runs=runs,
                 staging_dir=self.upload_staging_dir,
-                timeout=self.max_runtime_seconds,
                 rust_param_sets=self.snowplow_rust_param_sets,
                 include_default_rust=self.include_default_snowplow_rust,
                 snowcopy_param_sets=getattr(self, "snowcopy_param_sets", []),
@@ -1880,7 +1902,11 @@ class BenchmarkingApp:
                 raw_tools.extend([x.strip() for x in t.split(",") if x.strip()])
             selected_tools = []
             for t in raw_tools:
-                norm = self.normalize_tool_name(t)
+                try:
+                    norm = self.normalize_tool_name(t)
+                except ValueError as e:
+                    print(f"Error: {e}")
+                    return 1
                 if not norm:
                     print(f"Error: Tool '{t}' not found. Available tools: {list(self.tools_paths.keys())}")
                     return 1
@@ -2110,30 +2136,8 @@ class BenchmarkingApp:
                     default=False,
                 ).ask()
 
-        if self.os_type == "Linux":
-            if self.operation_mode == "correctness":
-                self.max_runtime_seconds = None
-            elif parsed_args.timeout is not None:
-                self.max_runtime_seconds = parsed_args.timeout
-            else:
-                wants_timeout = questionary.confirm(
-                    "Do you want to set a maximum runtime per program?",
-                    default=False,
-                ).ask()
-                if wants_timeout:
-                    t_str = questionary.text(
-                        "Maximum runtime in seconds (per program). Leave empty or 0 for no limit:",
-                        default="0",
-                    ).ask()
-                    try:
-                        t_val = int(t_str) if t_str is not None and str(t_str).strip() != "" else 0
-                    except Exception:
-                        t_val = 0
-                    self.max_runtime_seconds = t_val if t_val > 0 else None
-                else:
-                    self.max_runtime_seconds = None
-        else:
-            self.max_runtime_seconds = parsed_args.timeout
+        # Timeout option removed; ensure no per-program timeout is configured in interactive mode
+        self.max_runtime_seconds = None
 
         if self.operation_mode != "correctness":
             if parsed_args.warmup is not None:
@@ -2215,8 +2219,7 @@ class BenchmarkingApp:
         self.snowcopy_param_sets = parsed_args.snowcopy_params or []
         self.include_default_snowcopy = True if parsed_args.include_default_snowcopy is None else parsed_args.include_default_snowcopy
 
-        # Timeout
-        self.max_runtime_seconds = parsed_args.timeout
+        # Timeout option removed; no configurable per-program timeout
 
         # Resolve tools
         if parsed_args.tools:
@@ -2444,11 +2447,8 @@ class BenchmarkingApp:
                         raw = f'"{s5_bin}" mb s3://{bucket} ; "{s5_bin}" cp --concurrency 50 "{effective_source}" s3://{bucket}'
                     commands.append(raw)
                 elif base == "rclone":
-                    is_vanilla = (tool == "rcloneVanilla" or tool == "rclone-vanilla" or "vanilla" in tool.lower())
-                    if is_vanilla:
-                        raw = f'"{resolved_path}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}'
-                    else:
-                        raw = f'"{resolved_path}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}'
+                    # Always use concurrency-optimized parameters
+                    raw = f'"{resolved_path}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{effective_source}" {RCLONE_CONFIG_NAME}:{bucket}'
                     if self.os_type == "Windows":
                         raw = "& " + raw
                     commands.append(raw)
@@ -2489,11 +2489,8 @@ class BenchmarkingApp:
                         raw = "& " + raw
                     commands.append(raw)
                 elif base == "rclone":
-                    is_vanilla = (tool == "rcloneVanilla" or tool == "rclone-vanilla" or "vanilla" in tool.lower())
-                    if is_vanilla:
-                        raw = f'"{resolved_path}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 40'
-                    else:
-                        raw = f'"{resolved_path}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50'
+                    # Always use concurrency-optimized parameters
+                    raw = f'"{resolved_path}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{source}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50'
                     if self.os_type == "Windows":
                         raw = "& " + raw
                     commands.append(raw)
@@ -2538,7 +2535,6 @@ class BenchmarkingApp:
 
         hyperfine_cmd = [
             self.tools_paths.get('hyperfine', 'hyperfine'),
-            "-i",  # ignore command failures so benchmark can continue and reports are still generated
             "--warmup", str(warmup),
             "--runs", str(runs),
             "--export-markdown", str(report_md),
@@ -2574,7 +2570,13 @@ class BenchmarkingApp:
 
         try:
             result = subprocess.run(hyperfine_cmd, env=self.env)
-            return result.returncode == 0
+            if result.returncode != 0:
+                # When any benchmarked command exits non-zero, hyperfine will exit non-zero as well.
+                # Treat this as an invalid test run and surface a clear message.
+                print("Hyperfine reported a failure (non-zero exit). At least one tool command exited with an error. This run will not be counted.")
+                print(f"See JSON/Markdown output (if any) for details: {report_json} / {report_md}")
+                return False
+            return True
         except Exception as e:
             print(f"Error running hyperfine: {e}")
             return False
@@ -2649,11 +2651,8 @@ class BenchmarkingApp:
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "rclone":
-                is_vanilla = (tool == "rcloneVanilla" or tool == "rclone-vanilla" or "vanilla" in tool.lower())
-                if is_vanilla:
-                    cmd = f'"{resolved_path}" --config "{self.rclone_config_path}" copy --transfers 40 --s3-upload-concurrency 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}'
-                else:
-                    cmd = f'"{resolved_path}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}'
+                # Always use concurrency-optimized parameters
+                cmd = f'"{resolved_path}" --config "{self.rclone_config_path}" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 "{source}" {RCLONE_CONFIG_NAME}:{bucket}'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "snowcopy":
@@ -2685,11 +2684,8 @@ class BenchmarkingApp:
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "rclone":
-                is_vanilla = (tool == "rcloneVanilla" or tool == "rclone-vanilla" or "vanilla" in tool.lower())
-                if is_vanilla:
-                    cmd = f'"{resolved_path}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 40'
-                else:
-                    cmd = f'"{resolved_path}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50'
+                # Always use concurrency-optimized parameters
+                cmd = f'"{resolved_path}" --config "{self.rclone_config_path}" copy {RCLONE_CONFIG_NAME}:{bucket} "{dest_dir}" --transfers 50 --s3-disable-http2 --multi-thread-streams 50'
                 result = self._run_with_cred_retry(cmd, env=self.env, shell=True)
                 return result.returncode == 0
             elif base == "snowcopy":
@@ -2977,7 +2973,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         dest="tools",
         default=None,
-        help="One or more tools to benchmark (e.g., rclone, rcloneVanilla, rcloneConcurrency, s5cmd, snowplowGo, snowplowRust, snowplowJava, snowcopy, or variant filenames).",
+        help="One or more tools to benchmark (e.g., rclone, s5cmd, snowplowGo, snowplowRust, snowplowJava, snowcopy, or variant filenames).",
     )
     parser.add_argument(
         "--tests", "--test", "--datasets", "--dataset",
@@ -3056,13 +3052,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         dest="include_default_snowcopy",
         help="Do NOT include the default snowcopy run when extra parameter sets are provided.",
-    )
-    parser.add_argument(
-        "--timeout", "--max-runtime",
-        type=int,
-        dest="timeout",
-        default=None,
-        help="Maximum runtime in seconds per program (Linux only).",
     )
     parser.add_argument(
         "--mtime", "--mtime-comparison",

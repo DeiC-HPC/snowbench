@@ -1337,8 +1337,6 @@ class BenchmarkingApp:
             parts.extend(["--warmup", str(warmup)])
             parts.extend(["--runs", str(runs)])
 
-        # Timeout option removed; no longer supported in reproduction command
-
         if rust_param_sets:
             for p in rust_param_sets:
                 parts.extend(["--rust-params", f'"{p}"'])

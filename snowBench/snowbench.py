@@ -818,7 +818,47 @@ class BenchmarkingApp:
             print(f"[DRY-RUN] Purging bucket {bucket}...")
             return
         print(f"Purging bucket {bucket}...")
+        # Prefer snowcopy if available. In some flows, tool discovery might not have
+        # been called yet; in that case, probe SNOWCOPY_DIR directly.
         snowcopy_bin = self.tools_paths.get('snowcopy') or (self.resolve_path('snowcopy') if hasattr(self, 'resolve_path') else None)
+        if not snowcopy_bin:
+            try:
+                # Try common names first
+                candidates: list[Path] = []
+                if self.os_type == "Windows":
+                    direct = SNOWCOPY_DIR / "snowcopy.exe"
+                    if direct.exists():
+                        candidates.append(direct)
+                # Also check bare name (Windows builds may also ship without extension)
+                bare = SNOWCOPY_DIR / "snowcopy"
+                if bare.exists():
+                    candidates.append(bare)
+
+                # As a last resort, scan for any file that starts with 'snowcopy'
+                if not candidates and SNOWCOPY_DIR.exists():
+                    for p in SNOWCOPY_DIR.rglob("*"):
+                        if p.is_file() and p.name.lower().startswith("snowcopy"):
+                            candidates.append(p)
+
+                # On POSIX ensure executability (try to set X bit if needed)
+                def _pick_executable(paths: list[Path]) -> str | None:
+                    for p in sorted(paths, key=lambda x: (len(x.name), x.name.lower())):
+                        if self.os_type != "Windows":
+                            if not os.access(p, os.X_OK):
+                                try:
+                                    p.chmod(0o755)
+                                except Exception:
+                                    pass
+                            if not os.access(p, os.X_OK):
+                                continue
+                        return str(p.resolve())
+                    return None
+
+                picked = _pick_executable(candidates)
+                if picked:
+                    snowcopy_bin = picked
+            except Exception:
+                pass
         if snowcopy_bin:
             config_path = SNOWCOPY_DIR / "config.json"
             if not config_path.exists() and Path(snowcopy_bin).parent.joinpath("config.json").exists():

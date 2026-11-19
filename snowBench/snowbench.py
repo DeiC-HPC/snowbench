@@ -10,6 +10,12 @@ import datetime
 from pathlib import Path
 import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import urllib.request
+import urllib.error
+import tarfile
+import io
+import re
+import ssl
 
 # Add current directory to path for questionary (bundled)
 sys.path.insert(0, str(Path(__file__).parent))
@@ -57,6 +63,9 @@ JRE_URLS = {
     "Linux": "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.2%2B10/OpenJDK25U-jdk_x64_linux_hotspot_25.0.2_10.tar.gz"
 }
 
+# Snowcopy releases API
+SNOWCOPY_RELEASES_API = "https://api.github.com/repos/DeiC-HPC/Snowcopy/releases"
+
 class BenchmarkingApp:
     def __init__(self, config_file: Path | None = None, dry_run: bool = False):
         self.dry_run = dry_run
@@ -88,6 +97,255 @@ class BenchmarkingApp:
         # Customization for snowcopy: extra parameter strings and include default run
         self.snowcopy_param_sets: list[str] = []
         self.include_default_snowcopy: bool = True
+
+    # ---------------------- Snowcopy releases handling ----------------------
+    def _http_get_json(self, url: str) -> list[dict] | dict | None:
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "snowbench/1.0 (+https://github.com/DeiC-HPC/Snowflow-Benchmark)",
+                "Accept": "application/vnd.github+json",
+            })
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+                return json.loads(data.decode("utf-8"))
+        except Exception as e:
+            print(f"Warning: failed to fetch {url}: {e}")
+            return None
+
+    def get_snowcopy_releases(self) -> list[dict]:
+        data = self._http_get_json(SNOWCOPY_RELEASES_API)
+        if not isinstance(data, list):
+            return []
+        # Sort releases by semantic version (newest to oldest). We parse the tag/name
+        # as a semver "vMAJOR.MINOR.PATCH[-pre]" and fall back to published_at.
+        def _semver_key(rel: dict) -> tuple:
+            tag = (rel.get("tag_name") or rel.get("name") or "").strip()
+            # Normalize like: v1.2.3, 1.2.3, refs/tags/v1.2.3, release/1.2.3
+            tag_norm = tag
+            # Extract last path segment if tag contains slashes
+            if "/" in tag_norm:
+                tag_norm = tag_norm.split("/")[-1]
+            if tag_norm.startswith("v"):
+                tag_norm = tag_norm[1:]
+            m = re.match(r"^(\d+)\.(\d+)\.(\d+)([\-+].*)?$", tag_norm)
+            if m:
+                major, minor, patch = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                # If there's a prerelease/build suffix, consider it lower priority than final
+                suffix = m.group(4) or ""
+                is_final = 1 if suffix == "" else 0
+                return (major, minor, patch, is_final)
+            # Fallback to date if available; older API already returns newest-first, but keep deterministic
+            # Use published_at date as YYYY-MM-DD, convert to tuple of ints
+            pub = (rel.get("published_at") or "0000-00-00")[:10]
+            try:
+                yyyy, mm, dd = (int(x) for x in pub.split("-"))
+            except Exception:
+                yyyy, mm, dd = (0, 0, 0)
+            return (0, yyyy, mm, dd)
+
+        # Sort descending (newest first)
+        data_sorted = sorted(data, key=_semver_key, reverse=True)
+        return data_sorted
+
+    def _asset_matches_platform(self, asset_name: str) -> bool:
+        name = asset_name.lower()
+        if self.os_type == "Windows":
+            # Prefer .zip or .exe for windows
+            return ("windows" in name or "win" in name) and (name.endswith(".zip") or name.endswith(".exe"))
+        else:
+            # Linux: prefer tar.gz or plain binary tagged linux
+            return ("linux" in name) and (name.endswith(".tar.gz") or not any(name.endswith(ext) for ext in (".zip", ".exe", ".dmg")))
+
+    def select_asset_for_platform(self, release: dict) -> dict | None:
+        assets = release.get("assets") or []
+        # Try to find an exact match first
+        for a in assets:
+            if self._asset_matches_platform(a.get("name", "")):
+                return a
+        # Fallback: pick first asset if nothing matched
+        return assets[0] if assets else None
+
+    def _download_bytes(self, url: str) -> bytes | None:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "snowbench/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return resp.read()
+        except Exception as e:
+            print(f"Warning: failed to download {url}: {e}")
+            return None
+
+    def _write_executable(self, dest: Path, data: bytes):
+        if getattr(self, "dry_run", False):
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest, "wb") as f:
+            f.write(data)
+        if self.os_type != "Windows":
+            try:
+                dest.chmod(0o755)
+            except Exception:
+                pass
+
+    def _extract_and_find_binary(self, archive_bytes: bytes, archive_name: str) -> tuple[str, bytes] | None:
+        name = archive_name.lower()
+        if name.endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(archive_bytes)) as z:
+                # Find a member that looks like snowcopy executable
+                members = z.namelist()
+                # Prefer exact basename
+                want = "snowcopy.exe" if self.os_type == "Windows" else "snowcopy"
+                chosen = None
+                for m in members:
+                    base = os.path.basename(m)
+                    if base.lower() == want:
+                        chosen = m
+                        break
+                if not chosen:
+                    for m in members:
+                        base = os.path.basename(m).lower()
+                        if base.startswith("snowcopy") and (base.endswith(".exe") or "." not in base):
+                            chosen = m
+                            break
+                if not chosen:
+                    return None
+                with z.open(chosen) as f:
+                    return (os.path.basename(chosen), f.read())
+        if name.endswith(".tar.gz") or name.endswith(".tgz"):
+            with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as t:
+                want = "snowcopy.exe" if self.os_type == "Windows" else "snowcopy"
+                chosen = None
+                for m in t.getmembers():
+                    base = os.path.basename(m.name).lower()
+                    if base == want or (base.startswith("snowcopy") and (base.endswith(".exe") or "." not in base)):
+                        chosen = m
+                        break
+                if not chosen:
+                    return None
+                f = t.extractfile(chosen)
+                if not f:
+                    return None
+                return (os.path.basename(chosen.name), f.read())
+        # Not an archive; return as-is
+        return (archive_name, archive_bytes)
+
+    def ensure_latest_snowcopy_downloaded(self, auto: bool = True):
+        if self.dry_run:
+            return
+        try:
+            SNOWCOPY_DIR.mkdir(exist_ok=True)
+        except Exception:
+            pass
+        releases = self.get_snowcopy_releases()
+        if not releases:
+            return
+        latest = releases[0]
+        tag = latest.get("tag_name") or latest.get("name") or "latest"
+        tag_sanitized = tag.replace("/", "-")
+        exe_suffix = ".exe" if self.os_type == "Windows" else ""
+        dest = SNOWCOPY_DIR / f"snowcopy-{tag_sanitized}{exe_suffix}"
+        if dest.exists():
+            return
+        asset = self.select_asset_for_platform(latest)
+        if not asset:
+            return
+        url = asset.get("browser_download_url") or asset.get("url")
+        if not url:
+            return
+        print(f"Fetching latest Snowcopy release {tag} for {self.os_type}...")
+        data = self._download_bytes(url)
+        if not data:
+            print("Warning: could not download Snowcopy asset.")
+            return
+        res = self._extract_and_find_binary(data, asset.get("name", "snowcopy"))
+        if not res:
+            print("Warning: could not find Snowcopy binary in the downloaded asset.")
+            return
+        _, bin_bytes = res
+        self._write_executable(dest, bin_bytes)
+        print(f"Saved Snowcopy to {dest}")
+
+    def prompt_fetch_snowcopy_versions(self):
+        print("Fetching Snowcopy releases from GitHub...")
+        releases = self.get_snowcopy_releases()
+        if not releases:
+            print("No releases found or network error.")
+            return
+        # Determine which versions are already downloaded locally for this platform
+        def _local_versions_for_platform() -> set[str]:
+            versions: set[str] = set()
+            try:
+                if SNOWCOPY_DIR.exists():
+                    for p in SNOWCOPY_DIR.iterdir():
+                        if not p.is_file():
+                            continue
+                        name = p.name
+                        if not name.lower().startswith("snowcopy-"):
+                            continue
+                        # Filter by platform-specific extension
+                        if self.os_type == "Windows":
+                            if not name.lower().endswith(".exe"):
+                                continue
+                            ver = name[len("snowcopy-"):-len(".exe")]
+                        else:
+                            if name.lower().endswith(".exe"):
+                                continue
+                            ver = name[len("snowcopy-"):]
+                        versions.add(ver)
+            except Exception:
+                pass
+            return versions
+
+        local_versions = _local_versions_for_platform()
+
+        choices = []
+        for r in releases:
+            tag = r.get("tag_name") or r.get("name") or "untagged"
+            published = (r.get("published_at") or "").split("T")[0]
+            # Consider both raw tag and sanitized version used in filenames
+            tag_sanitized = tag.replace("/", "-")
+            already = (tag in local_versions) or (tag_sanitized in local_versions)
+            status = "  [downloaded]" if already else ""
+            title = f"{tag}  ({published}){status}"
+            choices.append(questionary.Choice(title=title, value=tag))
+        selected = questionary.checkbox(
+            "Select Snowcopy version(s) to download:",
+            choices=choices,
+            validate=lambda x: True if len(x) > 0 else "Select at least one version",
+        ).ask() or []
+        if not selected:
+            return
+        # Map tag -> release
+        rel_by_tag = {}
+        for r in releases:
+            tag = r.get("tag_name") or r.get("name") or "untagged"
+            rel_by_tag[tag] = r
+        for tag in selected:
+            release = rel_by_tag.get(tag)
+            if not release:
+                continue
+            asset = self.select_asset_for_platform(release)
+            if not asset:
+                print(f"No suitable asset found for {tag} and platform {self.os_type}")
+                continue
+            url = asset.get("browser_download_url") or asset.get("url")
+            if not url:
+                continue
+            print(f"Downloading Snowcopy {tag}...")
+            data = self._download_bytes(url)
+            if not data:
+                print(f"Failed to download {tag}")
+                continue
+            name = asset.get("name", f"snowcopy-{tag}")
+            res = self._extract_and_find_binary(data, name)
+            if not res:
+                print(f"Could not extract Snowcopy binary for {tag}")
+                continue
+            _, bin_bytes = res
+            exe_suffix = ".exe" if self.os_type == "Windows" else ""
+            tag_sanitized = tag.replace("/", "-")
+            dest = SNOWCOPY_DIR / f"snowcopy-{tag_sanitized}{exe_suffix}"
+            self._write_executable(dest, bin_bytes)
+            print(f"Saved {dest}")
 
     def load_config(self):
         if self.config_file.exists():
@@ -239,14 +497,12 @@ class BenchmarkingApp:
 
         target_dir.mkdir(exist_ok=True)
         print(f"Downloading {name} from {url}...")
-        import urllib.request
         try:
             filename = TOOLS_DIR / f"{name}_download"
-            # Using a more robust download (with headers if needed, though here simple should work)
-            opener = urllib.request.build_opener()
-            opener.addheaders = [('User-agent', 'Mozilla/5.0')]
-            urllib.request.install_opener(opener)
-            urllib.request.urlretrieve(url, filename)
+            if not self._download_file(url, filename):
+                print(f"Failed to download {name}: see messages above.")
+                if target_dir.exists(): shutil.rmtree(target_dir)
+                return None
         except Exception as e:
             print(f"Failed to download {name}: {e}")
             if target_dir.exists(): shutil.rmtree(target_dir)
@@ -274,6 +530,51 @@ class BenchmarkingApp:
             pass
 
         return target_dir
+
+    def _download_file(self, url: str, dest: Path) -> bool:
+        """Download a file to dest using multiple strategies to survive wonky SSL setups.
+
+        Order of attempts:
+        1) urllib with a proper User-Agent and default SSL context
+        2) On Windows, fall back to PowerShell Invoke-WebRequest (uses Windows cert store)
+        """
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) snowbench/1.0",
+            })
+            ctx = ssl.create_default_context()
+            with urllib.request.urlopen(req, context=ctx, timeout=120) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f)
+            return True
+        except Exception as e1:
+            msg = str(e1)
+            print(f"Primary download failed (urllib): {msg}")
+
+            # Windows PowerShell fallback uses OS cert store, which often succeeds when Python's fails
+            if self.os_type == "Windows":
+                try:
+                    ps_cmd = [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        # Ensure TLS 1.2+ and set a UA to avoid 403s
+                        (
+                            "[Net.ServicePointManager]::SecurityProtocol = "
+                            "[Net.SecurityProtocolType]::Tls12 -bor "
+                            "[Net.SecurityProtocolType]::Tls13; "
+                            "$wc = New-Object Net.WebClient; "
+                            "$wc.Headers.Add('User-Agent','Mozilla/5.0 snowbench/1.0'); "
+                            f"$wc.DownloadFile('{url}', '{str(dest)}')"
+                        ),
+                    ]
+                    res = subprocess.run(ps_cmd, capture_output=True, text=True)
+                    if res.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
+                        return True
+                    print(f"PowerShell fallback failed (code {res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
+                except Exception as e2:
+                    print(f"PowerShell fallback error: {e2}")
+
+        return False
 
     def ensure_tool(self, tool_key, urls, exe_name):
         # Try to use an already downloaded tool first
@@ -462,6 +763,35 @@ class BenchmarkingApp:
             def _register_variants(base_key: str, paths: list[Path]):
                 if not paths:
                     return False
+                # For snowcopy, prefer newest version first based on semver in filename
+                if base_key == "snowcopy":
+                    import re as _re
+                    def _semver_key_from_filename(p: Path) -> tuple:
+                        name = p.name
+                        # Strip extension for Windows if present
+                        base = name
+                        if base.lower().endswith('.exe'):
+                            base = base[:-4]
+                        # Expected patterns: snowcopy-<ver>, snowcopy<sep><ver>
+                        # Find the last segment after 'snowcopy' and optional separators
+                        # Normalize possible 'v' prefix and path-like tags
+                        ver = ""
+                        if base.lower().startswith("snowcopy"):
+                            tail = base[len("snowcopy"):]
+                            # Remove common separators
+                            tail = tail.lstrip("-_")
+                            ver = tail
+                        # Also try to extract using regex anywhere in the name
+                        m = _re.search(r"(\d+)\.(\d+)\.(\d+)([\-+].*)?$", ver) or _re.search(r"(\d+)\.(\d+)\.(\d+)([\-+].*)?$", base)
+                        if m:
+                            major, minor, patch = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                            suffix = m.group(4) or ""
+                            is_final = 1 if suffix == "" else 0
+                            return (major, minor, patch, is_final)
+                        # Fallback: zero so unknown versions go last
+                        return (0, 0, 0, 0)
+                    # Sort descending (newest first)
+                    paths = sorted(paths, key=_semver_key_from_filename, reverse=True)
                 self.tools_variants[base_key] = []
                 for p in paths:
                     path_str = str(p.resolve())
@@ -474,7 +804,8 @@ class BenchmarkingApp:
                         "path": path_str,
                         "filename": p.name,
                     })
-                # Pick primary as first (shortest filename)
+                # Pick primary as first entry in paths (newest for snowcopy, otherwise shortest filename)
+                # For non-snowcopy we preserved the previous sorting (shortest name first) from all_matches
                 primary = paths[0]
                 self.tools_paths[base_key] = str(primary.resolve())
                 self.tool_display_names[base_key] = primary.name
@@ -1771,6 +2102,11 @@ class BenchmarkingApp:
             self.ensure_bucket_suffix()
 
         self.setup_tools()
+        # Ensure we have the latest Snowcopy downloaded for this platform (version-suffixed)
+        try:
+            self.ensure_latest_snowcopy_downloaded(auto=True)
+        except Exception as e:
+            print(f"Note: failed to ensure latest Snowcopy: {e}")
         self.check_snowplow_tools(prompt_user=False)
         self.configure_tools()
         # Generate any pre-configured / selected datasets if defined
@@ -1785,10 +2121,18 @@ class BenchmarkingApp:
             self.operation_mode = parsed_args.mode.lower()
         else:
             self.operation_mode = questionary.select(
-                "What do you want to benchmark?",
-                choices=["Upload", "Download", "Correctness"],
+                "What do you want to do?",
+                choices=["Upload", "Download", "Correctness", "Fetch Snowcopy versions"],
                 default="Upload",
             ).ask().lower()
+
+        # Handle dedicated Snowcopy versions fetch mode
+        if self.operation_mode == "fetch snowcopy versions":
+            try:
+                self.prompt_fetch_snowcopy_versions()
+            except Exception as e:
+                print(f"Failed to fetch/download Snowcopy versions: {e}")
+            return 0
 
         tests_map = {}
         if self.operation_mode == "download":
@@ -2245,11 +2589,22 @@ class BenchmarkingApp:
                     pass
 
         self.setup_tools()
+        try:
+            # In non-interactive runs also ensure latest Snowcopy is available
+            self.ensure_latest_snowcopy_downloaded(auto=True)
+        except Exception as e:
+            print(f"Note: failed to ensure latest Snowcopy: {e}")
         self.check_snowplow_tools(prompt_user=False)
         self.configure_tools()
 
         # Mode
         self.operation_mode = parsed_args.mode or ("download" if parsed_args.buckets else "upload")
+        if self.operation_mode == "fetch":
+            # Non-interactive fetch is treated as interactive selection for now
+            self.prompt_fetch_snowcopy_versions()
+            # Re-scan tools so new binaries become available immediately
+            self.check_snowplow_tools(prompt_user=False)
+            return 0
 
         # Tool parameters
         self.snowplow_rust_param_sets = parsed_args.rust_params or []
@@ -3001,10 +3356,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-m", "--mode",
-        choices=["upload", "download", "correctness"],
+        choices=["upload", "download", "correctness", "fetch"],
         type=str.lower,
         default=None,
-        help="Operation mode to benchmark (upload, download, correctness).",
+        help="Operation mode (upload, download, correctness, fetch). 'fetch' lets you download Snowcopy releases.",
     )
     parser.add_argument(
         "-t", "--tools", "--tool",

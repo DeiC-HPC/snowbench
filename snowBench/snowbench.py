@@ -97,6 +97,10 @@ class BenchmarkingApp:
         # Customization for snowcopy: extra parameter strings and include default run
         self.snowcopy_param_sets: list[str] = []
         self.include_default_snowcopy: bool = True
+        # Internal: store last constructed benchmark commands per test so we can include them in metadata/uploads
+        self._last_commands: list[str] | None = None
+        self._last_test_name: str | None = None
+        self._last_report_dir: Path | None = None
 
     # ---------------------- Snowcopy releases handling ----------------------
     def _http_get_json(self, url: str) -> list[dict] | dict | None:
@@ -1823,6 +1827,202 @@ class BenchmarkingApp:
         summary_file.write_text(summary_text, encoding="utf-8")
         return summary_file
 
+    # -------------------- Reporting & upload helpers --------------------
+    def _get_machine_id(self) -> str:
+        """Return the machine identifier for uploads based on the bench bucket suffix.
+
+        Requirement: Use the test-setup's bench bucket suffix exclusively; do not
+        consult environment variables, git branch, or hostname. This ensures that
+        results are grouped per configured setup/machine as intended.
+        """
+        sfx = str(self.config.get("bucket_suffix", "")).strip().lower()
+        if not sfx:
+            # Keep a deterministic fallback that mirrors get_bucket_name()'s default
+            sfx = "default"
+        return self._sanitize_path_part(sfx)
+
+    def _sanitize_path_part(self, s: str) -> str:
+        # Replace characters that are unsafe in rclone remote paths
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", s.strip()) or "unknown"
+
+    def _is_memory_mapped_dir(self, p: Path | None) -> bool:
+        """Best-effort detection whether a directory is on a memory-backed FS.
+
+        On Linux, parses /proc/mounts to detect tmpfs, ramfs, zram, overlay on tmpfs.
+        On other OS: returns False.
+        """
+        if p is None:
+            return False
+        try:
+            if self.os_type != "Linux":
+                return False
+            p = Path(p).resolve()
+            mounts_file = Path("/proc/mounts")
+            if not mounts_file.exists():
+                return False
+            mounts = []
+            with mounts_file.open("r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        dev, mnt, fstype = parts[0], parts[1], parts[2]
+                        mounts.append((Path(mnt), fstype))
+            # find deepest mount point that is a prefix of p
+            mounts.sort(key=lambda x: len(str(x[0])), reverse=True)
+            for mnt, fstype in mounts:
+                try:
+                    if str(p).startswith(str(mnt)):
+                        if fstype.lower() in {"tmpfs", "ramfs", "zram", "zramfs"}:
+                            return True
+                        # Some RAM disks might show as overlay over tmpfs; quick heuristic
+                        if "tmpfs" in fstype.lower():
+                            return True
+                        return False
+                except Exception:
+                    pass
+        except Exception:
+            return False
+        return False
+
+    def _get_tool_versions(self, tools: list[str]) -> dict:
+        """Return a mapping tool_base -> version/info string.
+
+        Tries common flags; falls back to file hash when not executable in this context (e.g., JAR).
+        """
+        versions: dict[str, str] = {}
+        for tool in tools:
+            base = self.resolve_base(tool)
+            path = self.resolve_path(tool)
+            info = None
+            if not path:
+                versions[base] = "<not-found>"
+                continue
+            try:
+                if base == "rclone":
+                    res = subprocess.run([path, "version"], capture_output=True, text=True)
+                    if res.returncode == 0:
+                        info = res.stdout.strip().splitlines()[0]
+                elif base == "s5cmd":
+                    res = subprocess.run([path, "version"], capture_output=True, text=True)
+                    if res.returncode == 0:
+                        info = res.stdout.strip().splitlines()[0]
+                elif base in ("snowplowGo", "snowplowRust", "snowcopy"):
+                    # Try --version then -v
+                    res = subprocess.run([path, "--version"], capture_output=True, text=True)
+                    if res.returncode != 0 or not res.stdout.strip():
+                        res = subprocess.run([path, "-v"], capture_output=True, text=True)
+                    if res.returncode == 0:
+                        out = (res.stdout or res.stderr or "").strip()
+                        info = out.splitlines()[0] if out else None
+                elif base == "snowplowJava":
+                    # Use JAR filename and SHA256 as identifier
+                    jar = Path(path)
+                    h = self._sha256_of_file(jar)
+                    info = f"jar:{jar.name} sha256:{h[:12]}" if h else f"jar:{jar.name}"
+            except Exception:
+                pass
+            # Special handling: early snowcopy mis-version should be reported as 0.1.5
+            if base == "snowcopy" and info:
+                try:
+                    norm = info.strip().lower()
+                    if "0.1.0-alpha.1" in norm:
+                        info = "snowcopy 0.1.5"
+                except Exception:
+                    pass
+            if not info:
+                try:
+                    p = Path(path)
+                    h = self._sha256_of_file(p)
+                    if h:
+                        info = f"sha256:{h[:12]}"
+                except Exception:
+                    pass
+            versions[base] = info or "<unknown>"
+        return versions
+
+    def _write_dataset_metadata(self,
+                                report_dir: Path,
+                                test_name: str,
+                                mode: str,
+                                bucket: str,
+                                tools: list[str],
+                                commands: list[str],
+                                start_time: datetime.datetime,
+                                end_time: datetime.datetime) -> Path:
+        meta = {
+            "test": test_name,
+            "mode": mode,
+            "bucket": bucket,
+            "start": start_time.isoformat(),
+            "end": end_time.isoformat(),
+            "duration_sec": (end_time - start_time).total_seconds(),
+            "machine": self._get_machine_id(),
+            "os": {
+                "platform": platform.system(),
+                "release": platform.release(),
+                "python": platform.python_version(),
+            },
+            "tools": self._get_tool_versions(tools),
+            "commands": commands,
+            "staging_dir": str(self.upload_staging_dir) if self.upload_staging_dir else None,
+            "staging_memory_based": bool(self._is_memory_mapped_dir(self.upload_staging_dir)),
+        }
+        meta_path = report_dir / f"{test_name}.meta.json"
+        try:
+            meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        except Exception as e:
+            print(f"Warning: failed to write metadata for {test_name}: {e}")
+        return meta_path
+
+    def _upload_completed_dataset_reports(self,
+                                          report_dir: Path,
+                                          test_name: str,
+                                          machine: str,
+                                          run_timestamp: str) -> bool:
+        """Upload the dataset's report artifacts to the lumi-o 'snowplow-complete-benchmarks' bucket.
+
+        Layout: lumio:snowplow-complete-benchmarks/<machine>/<test_name>/<run_timestamp>/
+        """
+        rclone_bin = self.tools_paths.get("rclone")
+        if not rclone_bin:
+            print("rclone not available; skipping upload of completed reports.")
+            return False
+        if self.dry_run:
+            print(f"[DRY-RUN] Would upload reports for {test_name} to {RCLONE_CONFIG_NAME}:snowplow-complete-benchmarks/{machine}/{test_name}/{run_timestamp}")
+            return True
+        src_files = [
+            report_dir / f"{test_name}.json",
+            report_dir / f"{test_name}.md",
+            report_dir / f"{test_name}.meta.json",
+        ]
+        existing = [str(p) for p in src_files if p.exists()]
+        if not existing:
+            print(f"No report files found for {test_name} to upload.")
+            return False
+        dest = f"{RCLONE_CONFIG_NAME}:snowplow-complete-benchmarks/{machine}/{self._sanitize_path_part(test_name)}/{run_timestamp}"
+        cmd = [
+            rclone_bin,
+            "--config", self.rclone_config_path,
+            "copy",
+            "--s3-disable-http2",
+        ]
+        # Use a temp folder to group copy command (rclone copy requires src dir, but we can pass multiple files with copyto per file)
+        # Fall back to invoking copyto for each file
+        success = True
+        for f in existing:
+            per_cmd = cmd + [f, f"{dest}/{Path(f).name}"]
+            try:
+                res = subprocess.run(per_cmd, capture_output=True, text=True)
+                if res.returncode != 0:
+                    print(f"Upload failed for {Path(f).name}: {res.stderr.strip() or res.stdout.strip()}")
+                    success = False
+            except Exception as e:
+                print(f"Upload error for {Path(f).name}: {e}")
+                success = False
+        if success:
+            print(f"Uploaded reports for {test_name} to {dest}")
+        return success
+
     def execute_test_run(
         self,
         mode: str,
@@ -1993,6 +2193,8 @@ class BenchmarkingApp:
             all_successful = True
             for test_name in selected_tests:
                 source_path = tests_map[test_name]
+                # Track per-dataset start time for metadata
+                _ds_start = datetime.datetime.now()
                 if mode == "upload":
                     self.purge_bucket()
                 if mode == "download":
@@ -2014,6 +2216,36 @@ class BenchmarkingApp:
                     bucket=per_test_bucket,
                 ):
                     all_successful = False
+                else:
+                    # Successful dataset -> write metadata and upload
+                    try:
+                        _ds_end = datetime.datetime.now()
+                        # Write metadata next to the report files
+                        if self._last_report_dir is None:
+                            self._last_report_dir = run_reports_dir
+                        if self._last_commands is None:
+                            self._last_commands = []
+                        self._write_dataset_metadata(
+                            report_dir=self._last_report_dir,
+                            test_name=test_name,
+                            mode=mode,
+                            bucket=per_test_bucket or "",
+                            tools=selected_tools,
+                            commands=self._last_commands,
+                            start_time=_ds_start,
+                            end_time=_ds_end,
+                        )
+                        # Upload only this dataset's artifacts
+                        machine = self._get_machine_id()
+                        run_ts = run_reports_dir.name if run_reports_dir else datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                        self._upload_completed_dataset_reports(
+                            report_dir=self._last_report_dir,
+                            test_name=test_name,
+                            machine=machine,
+                            run_timestamp=run_ts,
+                        )
+                    except Exception as e:
+                        print(f"Warning: post-dataset upload failed for {test_name}: {e}")
 
             if self.dry_run:
                 repro_cmd = self.generate_reproduction_command(
@@ -2960,6 +3192,14 @@ class BenchmarkingApp:
                 print(f"[DRY-RUN] Cleanup command: {cleanup_cmd}")
             print(f"[DRY-RUN] Hyperfine execution: {' '.join(hyperfine_cmd)}")
             return True
+
+        # Store last commands context for later metadata/report upload
+        try:
+            self._last_commands = final_commands[:]
+            self._last_test_name = test_name
+            self._last_report_dir = report_dir
+        except Exception:
+            pass
 
         try:
             result = subprocess.run(hyperfine_cmd, env=self.env)

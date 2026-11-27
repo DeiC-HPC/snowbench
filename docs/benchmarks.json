@@ -1,0 +1,1298 @@
+{
+  "meta": {
+    "generated_by": "snowgraph",
+    "series_count": 30
+  },
+  "datasets": {
+    "s3_bigfile1": {
+      "size_gib": 9.8,
+      "file_count": 1
+    },
+    "s3_testdata1": {
+      "size_gib": 16.8,
+      "file_count": 1201
+    },
+    "s3_testdata2": {
+      "size_gib": 66.4,
+      "file_count": 2106
+    },
+    "s3_testdata2_x3": {
+      "size_gib": 199.1,
+      "file_count": 6318
+    },
+    "s3_testdata3": {
+      "size_gib": 2.4,
+      "file_count": 50000
+    },
+    "download_bigfile-1": {
+      "size_gib": 9.8,
+      "file_count": 1
+    },
+    "download_testdata1": {
+      "size_gib": 16.8,
+      "file_count": 1201
+    }
+  },
+  "series": [
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_bigfile1",
+      "size_gib": 9.8,
+      "file_count": 1,
+      "tool": "rclone",
+      "version": "rclone v1.75.2",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/rclone/rclone-v1.75.2-linux-amd64/rclone\" --config \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/rclone.conf\" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData2/BigFile-1.bin\" lumio:bench-test-lumi-login"
+      },
+      "params_key": "be1a37cc91",
+      "runs_seconds": [
+        10.47095053762,
+        7.76573999562,
+        6.39091997162,
+        17.06398452862,
+        17.646840081620002,
+        6.11742504162,
+        5.80446089462,
+        6.28010924562,
+        5.90942336962,
+        5.43443625462
+      ],
+      "throughput_gib_per_s": [
+        0.9359226714700437,
+        1.261953143618941,
+        1.5334255543049542,
+        0.5743090064083963,
+        0.5553402169835013,
+        1.601981214861734,
+        1.6883566239688788,
+        1.560482408301243,
+        1.6583682344340445,
+        1.8033149237271275
+      ],
+      "mean_seconds": 8.88842899212,
+      "mean_throughput": 1.3173453998078863
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_bigfile1",
+      "size_gib": 9.8,
+      "file_count": 1,
+      "tool": "s5cmd",
+      "version": "v2.2.2-48f7e59",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/s5cmd/s5cmd\" mb s3://bench-test-lumi-login ; \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/s5cmd/s5cmd\" cp --concurrency 50 \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData2/BigFile-1.bin\" s3://bench-test-lumi-login"
+      },
+      "params_key": "6fa8319726",
+      "runs_seconds": [
+        8.46158323262,
+        8.42956064362,
+        8.269468934619999,
+        8.62752515562,
+        19.035380052620003,
+        8.29705650562,
+        8.36578369462,
+        18.630306600620003,
+        20.230188754620002,
+        8.55794271962
+      ],
+      "throughput_gib_per_s": [
+        1.158175690126206,
+        1.162575419327131,
+        1.1850821470496682,
+        1.135899324920107,
+        0.5148308031102926,
+        1.1811417691758497,
+        1.1714383682071938,
+        0.5260246226797933,
+        0.484424545854124,
+        1.1451350308214205
+      ],
+      "mean_seconds": 11.69047962942,
+      "mean_throughput": 0.9664727721271786
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_bigfile1",
+      "size_gib": 9.8,
+      "file_count": 1,
+      "tool": "snowcopy",
+      "version": "snowcopy 0.1.5",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/snowcopy/snowcopy-v0.1.5\" --config \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/snowcopy/config.json\" cp \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData2/BigFile-1.bin\" lumio:bench-test-lumi-login"
+      },
+      "params_key": "442ea5eeff",
+      "runs_seconds": [
+        14.38098182962,
+        5.58647046662,
+        5.37486897762,
+        9.69980635762,
+        14.40496623562,
+        5.42303365162,
+        5.28586923262,
+        5.30267403862,
+        5.30170535862,
+        5.87709849562
+      ],
+      "throughput_gib_per_s": [
+        0.681455558188335,
+        1.7542382186671304,
+        1.8233002591887282,
+        1.0103294476906015,
+        0.6803209281925958,
+        1.8071066177272361,
+        1.8539997053885728,
+        1.8481241593628885,
+        1.8484618320152892,
+        1.6674894945700849
+      ],
+      "mean_seconds": 7.66374746442,
+      "mean_throughput": 1.4974826220991462
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata1",
+      "size_gib": 16.8,
+      "file_count": 1201,
+      "tool": "rclone",
+      "version": "rclone v1.75.2",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/rclone/rclone-v1.75.2-linux-amd64/rclone\" --config \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/rclone.conf\" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData1\" lumio:bench-test-lumi-login"
+      },
+      "params_key": "baf7abb1be",
+      "runs_seconds": [
+        10.0998091943,
+        16.2771794843,
+        16.6536431913,
+        21.1843179883,
+        17.474839465299997,
+        22.0934348363,
+        23.0400177473,
+        22.0572608343,
+        24.8834301283,
+        13.4248331853,
+        11.42839435598,
+        9.90969192198,
+        20.28081115298,
+        19.473774950979998,
+        21.20245475598,
+        20.64943488598,
+        21.63103509398,
+        22.353210580979997,
+        9.79188392298,
+        17.72179386398
+      ],
+      "throughput_gib_per_s": [
+        1.6633977609677386,
+        1.032119847065905,
+        1.0087882757555693,
+        0.7930394553781983,
+        0.961382222329422,
+        0.760406886682791,
+        0.729166105003055,
+        0.7616539572255169,
+        0.6751480769885222,
+        1.2514121976871757,
+        1.4700227763149654,
+        1.6953100189459054,
+        0.8283692340151523,
+        0.8626986828331689,
+        0.7923610824006915,
+        0.8135815867487209,
+        0.7766618623200101,
+        0.7515698892173843,
+        1.7157066129606646,
+        0.9479852958986522
+      ],
+      "mean_seconds": 18.08156257704,
+      "mean_throughput": 1.0145390913369605
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata1",
+      "size_gib": 16.8,
+      "file_count": 1201,
+      "tool": "s5cmd",
+      "version": "v2.2.2-48f7e59",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/s5cmd/s5cmd\" mb s3://bench-test-lumi-login ; \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/s5cmd/s5cmd\" cp --concurrency 50 \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData1\" s3://bench-test-lumi-login"
+      },
+      "params_key": "ba4bca192c",
+      "runs_seconds": [
+        28.5562857033,
+        30.5641685003,
+        28.8413505533,
+        23.0675167693,
+        33.186195188300005,
+        27.771115232299998,
+        26.125261483299997,
+        26.166416362299998,
+        23.264068741299997,
+        24.3932175753,
+        35.361998888980004,
+        35.232031435980005,
+        32.64587670198,
+        31.51485230798,
+        30.00727174898,
+        28.168435523979998,
+        29.307528835979998,
+        28.05399028598,
+        29.76112330498,
+        26.888441410979997
+      ],
+      "throughput_gib_per_s": [
+        0.588311805483112,
+        0.5496632437370282,
+        0.5824969939931527,
+        0.7282968586527144,
+        0.5062345925670606,
+        0.6049450970719489,
+        0.643055764656711,
+        0.6420443582104378,
+        0.7221436708607841,
+        0.6887160313369766,
+        0.47508626570415535,
+        0.4768388115947052,
+        0.5146132282911264,
+        0.5330819841965754,
+        0.5598642935798075,
+        0.5964122496507851,
+        0.5732315438132447,
+        0.5988452918369981,
+        0.5644948219138226,
+        0.6248037862521721
+      ],
+      "mean_seconds": 28.943857327739998,
+      "mean_throughput": 0.5886590346701659
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata1",
+      "size_gib": 16.8,
+      "file_count": 1201,
+      "tool": "snowcopy",
+      "version": "snowcopy 0.1.5",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/snowcopy/snowcopy-v0.1.5\" --config \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/snowcopy/config.json\" cp \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData1\" lumio:bench-test-lumi-login"
+      },
+      "params_key": "f3cd733d42",
+      "runs_seconds": [
+        10.2326528243,
+        9.029451984300001,
+        9.3547786463,
+        10.123595638300001,
+        11.739765480300001,
+        9.739858164300001,
+        10.4292642193,
+        12.8064414003,
+        13.3297232853,
+        9.5905868643,
+        13.97906808498,
+        9.21768410398,
+        8.96435614798,
+        15.97904464598,
+        14.40795561898,
+        13.21076411798,
+        14.30656190398,
+        12.035999586980001,
+        12.19966869898,
+        13.76272040298
+      ],
+      "throughput_gib_per_s": [
+        1.6418029897490696,
+        1.8605780316691505,
+        1.7958735994939585,
+        1.6594894344101965,
+        1.4310336972396394,
+        1.7248711137886892,
+        1.6108518920165584,
+        1.3118398370687463,
+        1.2603412419316324,
+        1.7517176203821603,
+        1.2017968506821273,
+        1.8225836132468587,
+        1.8740888606691133,
+        1.0513769985758528,
+        1.1660224701045645,
+        1.2716902557615883,
+        1.1742863248874869,
+        1.395812610210911,
+        1.3770865762448639,
+        1.220688897840455
+      ],
+      "mean_seconds": 11.721997090990001,
+      "mean_throughput": 1.4801916457986812
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata2",
+      "size_gib": 66.4,
+      "file_count": 2106,
+      "tool": "rclone",
+      "version": "rclone v1.75.2",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/rclone/rclone-v1.75.2-linux-amd64/rclone\" --config \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/rclone.conf\" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData2\" lumio:bench-test-lumi-login"
+      },
+      "params_key": "ded001ca70",
+      "runs_seconds": [
+        44.05620414642,
+        42.07955784442,
+        45.43411206442,
+        40.01213943642,
+        39.12947824442,
+        81.41515366042,
+        73.03252880242,
+        56.08433942342,
+        54.94575931142,
+        60.13472630242
+      ],
+      "throughput_gib_per_s": [
+        1.5071657054094085,
+        1.577963348509971,
+        1.4614569754516815,
+        1.659496366234322,
+        1.6969303701223994,
+        0.8155729862889196,
+        0.9091839087160265,
+        1.183931212930937,
+        1.2084645081280976,
+        1.1041872821715641
+      ],
+      "mean_seconds": 53.63239992362,
+      "mean_throughput": 1.3124352663963328
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata2",
+      "size_gib": 66.4,
+      "file_count": 2106,
+      "tool": "s5cmd",
+      "version": "v2.2.2-48f7e59",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/s5cmd/s5cmd\" mb s3://bench-test-lumi-login ; \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/s5cmd/s5cmd\" cp --concurrency 50 \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData2\" s3://bench-test-lumi-login"
+      },
+      "params_key": "19c287906a",
+      "runs_seconds": [
+        94.31902705042,
+        93.38569454542001,
+        93.19565316142001,
+        95.08200426642,
+        102.61158062442,
+        87.06770877642,
+        104.99668799142,
+        92.90548680442001,
+        88.78866868942,
+        95.21574250342
+      ],
+      "throughput_gib_per_s": [
+        0.7039936911616427,
+        0.711029674547262,
+        0.7124795819070182,
+        0.6983445554423426,
+        0.6471004500265715,
+        0.7626248690029006,
+        0.6324009001638795,
+        0.7147048283572527,
+        0.7478431761632234,
+        0.6973636738443227
+      ],
+      "mean_seconds": 94.75682544132,
+      "mean_throughput": 0.7027885400616416
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata2",
+      "size_gib": 66.4,
+      "file_count": 2106,
+      "tool": "snowcopy",
+      "version": "snowcopy 0.1.5",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/snowcopy/snowcopy-v0.1.5\" --config \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/snowcopy/config.json\" cp \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData2\" lumio:bench-test-lumi-login"
+      },
+      "params_key": "78e2e55bae",
+      "runs_seconds": [
+        40.96577236742,
+        85.11071143642,
+        34.13977203042,
+        29.58895850142,
+        70.80857892542001,
+        40.55468055442,
+        30.31376315342,
+        27.87984659742,
+        73.52787329242001,
+        57.798471370419996
+      ],
+      "throughput_gib_per_s": [
+        1.6208653264110746,
+        0.7801603215313574,
+        1.9449456177046163,
+        2.2440803381711936,
+        0.937739480267449,
+        1.6372955992317182,
+        2.1904241866621814,
+        2.3816486854753594,
+        0.9030588949027196,
+        1.1488193100204045
+      ],
+      "mean_seconds": 49.068842822920004,
+      "mean_throughput": 1.5789037760378073
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata2_x3",
+      "size_gib": 199.1,
+      "file_count": 6318,
+      "tool": "rclone",
+      "version": "rclone v1.75.2",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/rclone/rclone-v1.75.2-linux-amd64/rclone\" --config \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/rclone.conf\" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData2_x3\" lumio:bench-test-lumi-login"
+      },
+      "params_key": "2eaa9b1468",
+      "runs_seconds": [
+        145.74581860894,
+        155.01513200093999,
+        156.04067581994,
+        159.73910348394,
+        152.79148946994,
+        143.68083186094,
+        159.72683164993998,
+        142.43105681794,
+        143.32512173294,
+        147.53854147894
+      ],
+      "throughput_gib_per_s": [
+        1.3660769269423643,
+        1.2843907393427416,
+        1.2759493571390799,
+        1.2464073959199182,
+        1.303083049263491,
+        1.3857102399900973,
+        1.2465031575681091,
+        1.3978692881180828,
+        1.3891493521351144,
+        1.3494778923812256
+      ],
+      "mean_seconds": 150.60346029244,
+      "mean_throughput": 1.3244617398800225
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata2_x3",
+      "size_gib": 199.1,
+      "file_count": 6318,
+      "tool": "s5cmd",
+      "version": "v2.2.2-48f7e59",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/s5cmd/s5cmd\" mb s3://bench-test-lumi-login ; \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/s5cmd/s5cmd\" cp --concurrency 50 \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData2_x3\" s3://bench-test-lumi-login"
+      },
+      "params_key": "69a42b7fcd",
+      "runs_seconds": [
+        201.64317800094,
+        195.42379811493998,
+        193.71017623094,
+        194.00473547994,
+        206.94955436894,
+        166.39821518194,
+        222.67538562694,
+        207.27254832094,
+        253.14494142394,
+        184.56481268593998
+      ],
+      "throughput_gib_per_s": [
+        0.9873877310100313,
+        1.0188114340245185,
+        1.0278241642949841,
+        1.0262636090168369,
+        0.9620702040510501,
+        1.196527257112126,
+        0.8941266653224209,
+        0.960571004760912,
+        0.7865059395619867,
+        1.0787538377577608
+      ],
+      "mean_seconds": 202.57873454354,
+      "mean_throughput": 0.9938841846912627
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata2_x3",
+      "size_gib": 199.1,
+      "file_count": 6318,
+      "tool": "snowcopy",
+      "version": "snowcopy 0.1.5",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/snowcopy/snowcopy-v0.1.5\" --config \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/snowcopy/config.json\" cp \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData2_x3\" lumio:bench-test-lumi-login"
+      },
+      "params_key": "b0a56c5ab7",
+      "runs_seconds": [
+        128.30768747294,
+        115.95041262294001,
+        155.08771437494,
+        152.02558369893998,
+        143.54059511594,
+        145.43791695994,
+        153.56031467794,
+        147.51605888493998,
+        124.05810993494,
+        140.61972887794
+      ],
+      "throughput_gib_per_s": [
+        1.5517386675836555,
+        1.7171133374699987,
+        1.2837896335144634,
+        1.3096479892113595,
+        1.3870640555668854,
+        1.3689690017689191,
+        1.2965589476523915,
+        1.3496835633013664,
+        1.6048930626495466,
+        1.415875294232872
+      ],
+      "mean_seconds": 140.61041226214,
+      "mean_throughput": 1.4285333552951458
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata3",
+      "size_gib": 2.4,
+      "file_count": 50000,
+      "tool": "rclone",
+      "version": "rclone v1.75.2",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/rclone/rclone-v1.75.2-linux-amd64/rclone\" --config \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/rclone.conf\" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData3\" lumio:bench-test-lumi-login"
+      },
+      "params_key": "6dbef57a5d",
+      "runs_seconds": [
+        22.6928353228,
+        19.3039401638,
+        18.7702557278,
+        18.6585531238,
+        18.2188631838,
+        18.028129147799998,
+        18.7012902248,
+        19.7358644428,
+        21.9757467718,
+        24.4474478048
+      ],
+      "throughput_gib_per_s": [
+        0.1057602527784911,
+        0.12432694981621605,
+        0.12786187012068462,
+        0.12862733696851708,
+        0.13173160014363858,
+        0.13312529438435244,
+        0.12833339150136988,
+        0.12160602374199846,
+        0.10921130576002808,
+        0.09816975658002162
+      ],
+      "mean_seconds": 20.0532925914,
+      "mean_throughput": 0.12087537817953178
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata3",
+      "size_gib": 2.4,
+      "file_count": 50000,
+      "tool": "s5cmd",
+      "version": "v2.2.2-48f7e59",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/s5cmd/s5cmd\" mb s3://bench-test-lumi-login ; \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/tools/s5cmd/s5cmd\" cp --concurrency 50 \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData3\" s3://bench-test-lumi-login"
+      },
+      "params_key": "f1003b2844",
+      "runs_seconds": [
+        71.3938540188,
+        126.02812484980001,
+        115.7185313758,
+        116.7575931808,
+        110.2634913808,
+        87.8910977048,
+        119.6292975468,
+        108.6503389148,
+        127.0384722278,
+        125.50080397880001
+      ],
+      "throughput_gib_per_s": [
+        0.033616339011030456,
+        0.01904336831846315,
+        0.02073997977217595,
+        0.02055540830037137,
+        0.021766043954761873,
+        0.0273065198031874,
+        0.02006197519517407,
+        0.022089208593099745,
+        0.018891914849986716,
+        0.01912338346776978
+      ],
+      "mean_seconds": 110.8871605179,
+      "mean_throughput": 0.02231941412660205
+    },
+    {
+      "machine": "lumi-login",
+      "dataset": "s3_testdata3",
+      "size_gib": 2.4,
+      "file_count": 50000,
+      "tool": "snowcopy",
+      "version": "snowcopy 0.1.5",
+      "parameters": {
+        "command": "\"/pfs/lustref1/flash/project_465002533/snowbench_deploy/snowcopy/snowcopy-v0.1.5\" --config \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/snowcopy/config.json\" cp \"/pfs/lustref1/flash/project_465002533/snowbench_deploy/testData3\" lumio:bench-test-lumi-login"
+      },
+      "params_key": "f15b724af3",
+      "runs_seconds": [
+        240.6022176358,
+        45.7417790108,
+        25.0509754548,
+        25.8808358028,
+        14.8565527988,
+        13.3090607488,
+        13.3318496478,
+        13.0833065708,
+        12.6275049928,
+        14.9706967648
+      ],
+      "throughput_gib_per_s": [
+        0.009974970403776096,
+        0.05246844464517527,
+        0.09580465257053045,
+        0.09273270841354932,
+        0.16154487736844672,
+        0.18032827750195624,
+        0.18002003198378733,
+        0.18343986568016712,
+        0.19006129883682019,
+        0.16031317965393727
+      ],
+      "mean_seconds": 41.945477942800004,
+      "mean_throughput": 0.1306688307058146
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "download_bigfile-1",
+      "size_gib": 9.8,
+      "file_count": 1,
+      "tool": "rclone",
+      "version": "rclone v1.75.2",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/tools/rclone/rclone-v1.75.2-linux-amd64/rclone\" --config \"/storage/snowbench_deploy/rclone.conf\" copy lumio:bigfile-1 \"/storage/snowbench_deploy/downloads/bigfile-1\" --transfers 50 --s3-disable-http2 --multi-thread-streams 50"
+      },
+      "params_key": "0c6e17c648",
+      "runs_seconds": [
+        13.54995528242,
+        101.93101995442,
+        59.896264446420005,
+        16.790376571419998,
+        37.861651147420005,
+        10.67536693342,
+        10.84734485442,
+        10.79906710842,
+        10.806637350419999,
+        12.54605097042
+      ],
+      "throughput_gib_per_s": [
+        0.7232496193337796,
+        0.09614345078055944,
+        0.16361621364161294,
+        0.5836676716757636,
+        0.2588371004170482,
+        0.9180012322874261,
+        0.9034468924445382,
+        0.9074857949867698,
+        0.9068500850191965,
+        0.7811222848612362
+      ],
+      "mean_seconds": 28.57037346192,
+      "mean_throughput": 0.6242420345447931
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "download_bigfile-1",
+      "size_gib": 9.8,
+      "file_count": 1,
+      "tool": "s5cmd",
+      "version": "v2.2.2-48f7e59",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/tools/s5cmd/s5cmd\" cp --concurrency 50 s3://bigfile-1/* \"/storage/snowbench_deploy/downloads/bigfile-1\""
+      },
+      "params_key": "909ccac6c5",
+      "runs_seconds": [
+        12.62913749442,
+        12.78720272342,
+        11.603256840419998,
+        12.421307236419999,
+        13.199033775419998,
+        13.90735615042,
+        10.95269110742,
+        12.37192358242,
+        13.15840834142,
+        12.65805137442
+      ],
+      "throughput_gib_per_s": [
+        0.7759833167015552,
+        0.7663912281652592,
+        0.8445904572121213,
+        0.7889668787247954,
+        0.742478590989753,
+        0.7046630498280612,
+        0.8947572705086974,
+        0.7921161115095637,
+        0.7447709286503588,
+        0.774210793598477
+      ],
+      "mean_seconds": 12.56883686262,
+      "mean_throughput": 0.7828928625888643
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "download_bigfile-1",
+      "size_gib": 9.8,
+      "file_count": 1,
+      "tool": "snowcopy",
+      "version": "snowcopy 0.1.5",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/snowcopy/snowcopy-v0.1.5\" --config \"/storage/snowbench_deploy/snowcopy/config.json\" cp lumio:bigfile-1 \"/storage/snowbench_deploy/downloads/bigfile-1\""
+      },
+      "params_key": "3be2938c43",
+      "runs_seconds": [
+        10.32565605842,
+        10.25368577642,
+        10.287368855419999,
+        10.11753395742,
+        10.35429274142,
+        10.19328575942,
+        10.35999377942,
+        10.09240622942,
+        10.161439589419999,
+        10.311444435419999
+      ],
+      "throughput_gib_per_s": [
+        0.9490922363241651,
+        0.9557538834022667,
+        0.9526245376957372,
+        0.9686154789540266,
+        0.9464673488317867,
+        0.9614171751187738,
+        0.9459465139320431,
+        0.9710271046593808,
+        0.9644302772024226,
+        0.9504003111665736
+      ],
+      "mean_seconds": 10.24571071822,
+      "mean_throughput": 0.9565774867287176
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "download_testdata1",
+      "size_gib": 16.8,
+      "file_count": 1201,
+      "tool": "rclone",
+      "version": "rclone v1.75.2",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/tools/rclone/rclone-v1.75.2-linux-amd64/rclone\" --config \"/storage/snowbench_deploy/rclone.conf\" copy lumio:testdata1 \"/storage/snowbench_deploy/downloads/testdata1\" --transfers 50 --s3-disable-http2 --multi-thread-streams 50"
+      },
+      "params_key": "921c6fa8a8",
+      "runs_seconds": [
+        16.9086355064,
+        16.8247673634,
+        17.3703429034,
+        17.4530308894,
+        17.0937775914,
+        16.8290892954,
+        17.1732547054,
+        20.1137010064,
+        20.6842660724,
+        16.7991832244
+      ],
+      "throughput_gib_per_s": [
+        0.993575146477143,
+        0.9985279223857872,
+        0.9671657084392753,
+        0.9625835252605544,
+        0.9828137701084985,
+        0.998271487251069,
+        0.9782653485432419,
+        0.8352515528919512,
+        0.8122115593174002,
+        1.0000486199590237
+      ],
+      "mean_seconds": 17.7250048558,
+      "mean_throughput": 0.9528714640633944
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "download_testdata1",
+      "size_gib": 16.8,
+      "file_count": 1201,
+      "tool": "s5cmd",
+      "version": "v2.2.2-48f7e59",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/tools/s5cmd/s5cmd\" cp --concurrency 50 s3://testdata1/* \"/storage/snowbench_deploy/downloads/testdata1\""
+      },
+      "params_key": "28fd1c76d4",
+      "runs_seconds": [
+        20.9527133344,
+        22.7395433284,
+        22.4004475184,
+        20.9753834974,
+        20.4639372064,
+        21.1986394314,
+        22.5351930624,
+        20.2828735794,
+        21.9746173994,
+        21.5869144694
+      ],
+      "throughput_gib_per_s": [
+        0.8018054622270756,
+        0.7388011165122234,
+        0.7499850164243494,
+        0.8009388720870082,
+        0.8209563893084014,
+        0.7925036913036685,
+        0.7455006022571345,
+        0.8282850028243863,
+        0.7645184302712233,
+        0.7782492502026831
+      ],
+      "mean_seconds": 21.5110262827,
+      "mean_throughput": 0.7821543833418154
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "download_testdata1",
+      "size_gib": 16.8,
+      "file_count": 1201,
+      "tool": "snowcopy",
+      "version": "snowcopy 0.1.5",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/snowcopy/snowcopy-v0.1.5\" --config \"/storage/snowbench_deploy/snowcopy/config.json\" cp lumio:testdata1 \"/storage/snowbench_deploy/downloads/testdata1\""
+      },
+      "params_key": "b61c71760f",
+      "runs_seconds": [
+        17.0847200764,
+        17.0882915214,
+        17.0154641964,
+        16.8363275904,
+        17.1622771294,
+        17.0228235264,
+        17.0761341794,
+        17.1466162834,
+        17.1336722604,
+        17.2937031934
+      ],
+      "throughput_gib_per_s": [
+        0.9833348117424939,
+        0.9831292952230499,
+        0.987337154372457,
+        0.9978423091256128,
+        0.978891080322937,
+        0.9869103074437428,
+        0.9838292334495053,
+        0.9797851495787209,
+        0.9805253505886653,
+        0.9714518522794807
+      ],
+      "mean_seconds": 17.0860029957,
+      "mean_throughput": 0.9833036544126665
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "s3_bigfile1",
+      "size_gib": 9.8,
+      "file_count": 1,
+      "tool": "rclone",
+      "version": "rclone v1.75.2",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/tools/rclone/rclone-v1.75.2-linux-amd64/rclone\" --config \"/storage/snowbench_deploy/rclone.conf\" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 \"/storage/snowbench_deploy/testData2/BigFile-1.bin\" lumio:bench-test-lyngby"
+      },
+      "params_key": "40cbb8a233",
+      "runs_seconds": [
+        9.79968887058,
+        9.788671739580002,
+        9.832766255580001,
+        9.803816474580001,
+        9.938116992580001,
+        9.761042679580001,
+        9.865421923580001,
+        9.82236447458,
+        9.83705241658,
+        9.85505579958
+      ],
+      "throughput_gib_per_s": [
+        1.000031748907961,
+        1.0011572826958937,
+        0.9966676462423374,
+        0.9996107154198677,
+        0.986102297579801,
+        1.0039911023544132,
+        0.9933685630389886,
+        0.997723106830552,
+        0.9962333822154338,
+        0.9944134461844096
+      ],
+      "mean_seconds": 9.83039976268,
+      "mean_throughput": 0.9969299291469658
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "s3_bigfile1",
+      "size_gib": 9.8,
+      "file_count": 1,
+      "tool": "s5cmd",
+      "version": "v2.2.2-48f7e59",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/tools/s5cmd/s5cmd\" mb s3://bench-test-lyngby ; \"/storage/snowbench_deploy/tools/s5cmd/s5cmd\" cp --concurrency 50 \"/storage/snowbench_deploy/testData2/BigFile-1.bin\" s3://bench-test-lyngby"
+      },
+      "params_key": "d4d8e0da8f",
+      "runs_seconds": [
+        10.614323864580001,
+        10.79693557258,
+        10.59071375058,
+        10.602717806580001,
+        10.57657609858,
+        10.619231800580001,
+        10.67895961458,
+        11.00922909958,
+        11.06481497158,
+        10.827176214580001
+      ],
+      "throughput_gib_per_s": [
+        0.9232806653566131,
+        0.9076649512374764,
+        0.9253389555036651,
+        0.9242913165073735,
+        0.9265758510748803,
+        0.9228539487634825,
+        0.9176923926765342,
+        0.8901622367340751,
+        0.8856903640206656,
+        0.9051298146236141
+      ],
+      "mean_seconds": 10.73806787938,
+      "mean_throughput": 0.912868049649838
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "s3_bigfile1",
+      "size_gib": 9.8,
+      "file_count": 1,
+      "tool": "snowcopy",
+      "version": "snowcopy 0.1.5",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/snowcopy/snowcopy-v0.1.5\" --config \"/storage/snowbench_deploy/snowcopy/config.json\" cp \"/storage/snowbench_deploy/testData2/BigFile-1.bin\" lumio:bench-test-lyngby"
+      },
+      "params_key": "9b35c1d536",
+      "runs_seconds": [
+        10.19959431658,
+        10.11880320158,
+        10.02983620658,
+        10.11477144358,
+        10.01658234758,
+        10.040202715580001,
+        10.167393863580001,
+        10.14795052358,
+        10.47139393958,
+        10.082794789580001
+      ],
+      "throughput_gib_per_s": [
+        0.9608225284087586,
+        0.9684939814295213,
+        0.9770847497560112,
+        0.9688800240978466,
+        0.9783776202236958,
+        0.9760759097814565,
+        0.9638654832782647,
+        0.9657122368924155,
+        0.9358830406482703,
+        0.9719527377595493
+      ],
+      "mean_seconds": 10.138932334780002,
+      "mean_throughput": 0.966714831227579
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "s3_testdata1",
+      "size_gib": 16.8,
+      "file_count": 1201,
+      "tool": "rclone",
+      "version": "rclone v1.75.2",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/tools/rclone/rclone-v1.75.2-linux-amd64/rclone\" --config \"/storage/snowbench_deploy/rclone.conf\" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 \"/storage/snowbench_deploy/testData1\" lumio:bench-test-lyngby"
+      },
+      "params_key": "2a8b9e20f4",
+      "runs_seconds": [
+        16.33923219212,
+        16.69542336912,
+        16.323280798120003,
+        16.32074313112,
+        16.244315454120002,
+        16.278779165120003,
+        16.26517801212,
+        16.34424307412,
+        16.37103689612,
+        16.21494724512,
+        16.24293008188,
+        16.23369232188,
+        16.20188576888,
+        16.383116952880002,
+        16.19850231188,
+        16.29168287088,
+        16.28244887688,
+        18.410164133880002,
+        16.19126257888,
+        16.29630067788
+      ],
+      "throughput_gib_per_s": [
+        1.0282000893592917,
+        1.0062637902955744,
+        1.0292048643759717,
+        1.0293648925805445,
+        1.0342079386139391,
+        1.0320184228554927,
+        1.0328814100578227,
+        1.0278848597523405,
+        1.0262025616704624,
+        1.0360810766779445,
+        1.03429614701977,
+        1.034884711801315,
+        1.0369163342867678,
+        1.025445893374198,
+        1.0371329198551191,
+        1.0312010203702513,
+        1.0317858282272816,
+        0.9125393927956983,
+        1.0375966616657828,
+        1.0309088137287319
+      ],
+      "mean_seconds": 16.40645829565,
+      "mean_throughput": 1.024750881468215
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "s3_testdata1",
+      "size_gib": 16.8,
+      "file_count": 1201,
+      "tool": "s5cmd",
+      "version": "v2.2.2-48f7e59",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/tools/s5cmd/s5cmd\" mb s3://bench-test-lyngby ; \"/storage/snowbench_deploy/tools/s5cmd/s5cmd\" cp --concurrency 50 \"/storage/snowbench_deploy/testData1\" s3://bench-test-lyngby"
+      },
+      "params_key": "04ca988f09",
+      "runs_seconds": [
+        22.04124759712,
+        21.013924385120003,
+        20.797330007120003,
+        22.02972661312,
+        21.46244784612,
+        21.212890435120002,
+        21.83566372412,
+        22.839835879120002,
+        21.31202979712,
+        21.164704662120002,
+        21.34224383088,
+        22.10257483588,
+        21.67711772788,
+        21.94869117588,
+        21.076613261880002,
+        20.75923582588,
+        21.37811434688,
+        21.644941459880002,
+        21.147126540880002,
+        20.73412013388
+      ],
+      "throughput_gib_per_s": [
+        0.7622073081831882,
+        0.7994698987256331,
+        0.8077960004600827,
+        0.7626059231254649,
+        0.7827625311172098,
+        0.7919712804524728,
+        0.7693835283533181,
+        0.7355569492230208,
+        0.7882871861539095,
+        0.7937743648305271,
+        0.787171214663575,
+        0.7600924383130189,
+        0.7750107837626725,
+        0.7654214944015416,
+        0.7970920086285943,
+        0.8092783443914576,
+        0.7858504135305953,
+        0.7761628753369305,
+        0.7944341737173384,
+        0.810258640903138
+      ],
+      "mean_seconds": 21.476029004300003,
+      "mean_throughput": 0.7827293679136844
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "s3_testdata1",
+      "size_gib": 16.8,
+      "file_count": 1201,
+      "tool": "snowcopy",
+      "version": "snowcopy 0.1.5",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/snowcopy/snowcopy-v0.1.5\" --config \"/storage/snowbench_deploy/snowcopy/config.json\" cp \"/storage/snowbench_deploy/testData1\" lumio:bench-test-lyngby"
+      },
+      "params_key": "e3e69cde9f",
+      "runs_seconds": [
+        16.45348139412,
+        16.57436956712,
+        16.58131226912,
+        16.604139165120003,
+        16.51996127612,
+        16.58313455112,
+        16.44919849312,
+        16.42511056412,
+        16.411346658120003,
+        16.546723592120003,
+        16.53568096988,
+        16.36338762088,
+        16.37480583488,
+        16.35856906188,
+        16.26572573988,
+        16.32340096088,
+        16.41202526788,
+        16.46206993788,
+        16.52685479188,
+        16.39869489188
+      ],
+      "throughput_gib_per_s": [
+        1.021060503706154,
+        1.0136132135805396,
+        1.0131888072144488,
+        1.0117959041978786,
+        1.0169515363383328,
+        1.0130774702582,
+        1.0213263586688874,
+        1.022824165135237,
+        1.0236819896609581,
+        1.0153067407254337,
+        1.0159847683685637,
+        1.026682273208689,
+        1.025966363779062,
+        1.0269846914146457,
+        1.0328466290815463,
+        1.0291972880077012,
+        1.0236396621250217,
+        1.0205277989581618,
+        1.0165273557225298,
+        1.02447177112361
+      ],
+      "mean_seconds": 16.458499630400002,
+      "mean_throughput": 1.0207827645637801
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "s3_testdata2",
+      "size_gib": 66.4,
+      "file_count": 2106,
+      "tool": "rclone",
+      "version": "rclone v1.75.2",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/tools/rclone/rclone-v1.75.2-linux-amd64/rclone\" --config \"/storage/snowbench_deploy/rclone.conf\" copy --transfers 50 --s3-upload-concurrency 50 --s3-disable-checksum --s3-disable-http2 --multi-thread-streams 50 \"/storage/snowbench_deploy/testData2\" lumio:bench-test-lyngby"
+      },
+      "params_key": "4e4ce67bbb",
+      "runs_seconds": [
+        63.698803453800004,
+        65.81369446379999,
+        65.2536034508,
+        64.9967776668,
+        65.7041968768,
+        62.246687306800006,
+        63.294256811800004,
+        67.94224001479999,
+        65.0741836528,
+        65.9717100668
+      ],
+      "throughput_gib_per_s": [
+        1.0424057658816017,
+        1.0089085644101397,
+        1.0175683255571375,
+        1.0215891061614393,
+        1.0105899342245168,
+        1.0667234333729159,
+        1.0490683253843183,
+        0.9773007187507501,
+        1.0203739220805876,
+        1.0064920241231634
+      ],
+      "mean_seconds": 64.9996153765,
+      "mean_throughput": 1.0221020119946571
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "s3_testdata2",
+      "size_gib": 66.4,
+      "file_count": 2106,
+      "tool": "s5cmd",
+      "version": "v2.2.2-48f7e59",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/tools/s5cmd/s5cmd\" mb s3://bench-test-lyngby ; \"/storage/snowbench_deploy/tools/s5cmd/s5cmd\" cp --concurrency 50 \"/storage/snowbench_deploy/testData2\" s3://bench-test-lyngby"
+      },
+      "params_key": "e38eb0a775",
+      "runs_seconds": [
+        72.8567977038,
+        69.5297255278,
+        68.61566648179999,
+        71.1474387788,
+        70.5668612888,
+        70.4730852778,
+        72.93435540979999,
+        72.3939569608,
+        68.3235764438,
+        68.89397112879999
+      ],
+      "throughput_gib_per_s": [
+        0.9113768665753035,
+        0.9549872302235878,
+        0.9677090292143751,
+        0.9332732300658081,
+        0.9409515853093308,
+        0.9422036758892537,
+        0.9104077170068198,
+        0.9172036284182448,
+        0.9718460809003135,
+        0.9637998639367528
+      ],
+      "mean_seconds": 70.57354350019999,
+      "mean_throughput": 0.941375890753979
+    },
+    {
+      "machine": "lyngby",
+      "dataset": "s3_testdata2",
+      "size_gib": 66.4,
+      "file_count": 2106,
+      "tool": "snowcopy",
+      "version": "snowcopy 0.1.5",
+      "parameters": {
+        "command": "\"/storage/snowbench_deploy/snowcopy/snowcopy-v0.1.5\" --config \"/storage/snowbench_deploy/snowcopy/config.json\" cp \"/storage/snowbench_deploy/testData2\" lumio:bench-test-lyngby"
+      },
+      "params_key": "011d72765d",
+      "runs_seconds": [
+        62.2128888188,
+        62.0730826358,
+        61.971901069800005,
+        61.912864242800005,
+        62.2125472388,
+        61.9448556548,
+        61.9654861368,
+        62.0625568298,
+        61.951613757800004,
+        61.9711540758
+      ],
+      "throughput_gib_per_s": [
+        1.067302953788166,
+        1.0697068226752524,
+        1.071453333748993,
+        1.0724750148790252,
+        1.0673088138495064,
+        1.071921135308268,
+        1.0715642551953843,
+        1.069888244889668,
+        1.0718042028669499,
+        1.0714662489387057
+      ],
+      "mean_seconds": 62.0278950461,
+      "mean_throughput": 1.070489102613992
+    }
+  ]
+}

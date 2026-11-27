@@ -77,3 +77,64 @@ Troubleshooting build issues
   Re-run python build_deploy_script.py to regenerate. Ensure TEMPLATE in build_deploy_script.py uses clean quoting and that strings are properly closed.
 - Payload not updated:
   Ensure you ran build_deploy_script.py after modifying any files under snowbench/.
+
+
+  Snowgraph – Benchmark Graph Generator and Static Site
+  ----------------------------------------------------
+
+  Overview
+  - `snowgraph/` provides a CLI to:
+    - Download/sync the benchmark reports bucket (requires credentials)
+    - Parse and aggregate per‑dataset results into `docs/benchmarks.json`
+    - Visualize results via a static site in `docs/` (GitHub Pages compatible)
+
+  Prerequisites
+  - Python 3.8+
+  - Install dependency for S3 sync:
+    - `pip install boto3`
+
+  Credentials (required)
+  - Snowgraph requires a `config.json` in the project root to access S3 (no anonymous access).
+  - Preferred format (custom S3 endpoint supported):
+  ```json
+  {
+    "s3_access_key": "...",
+    "s3_secret_key": "...",
+    "s3_url": "https://lumidata.eu"
+  }
+  ```
+  - Legacy AWS format is also accepted:
+  ```json
+  {
+    "aws_access_key_id": "...",
+    "aws_secret_access_key": "...",
+    "region": "us-east-1"
+  }
+  ```
+  - Notes:
+    - When `s3_url` is provided, Snowgraph connects to that endpoint using SigV4.
+    - If `region` is omitted, `us-east-1` is used by default.
+
+  Usage
+  - Sync the bucket and build the dataset JSON in one step:
+    - `python -m snowgraph.cli all --bucket snowplow-complete-benchmarks --out docs/benchmarks.json`
+    - Optional: `--prefix <subfolder>` to limit scope; `--dest .cache/snowgraph` controls local download dir.
+
+  - Or run steps separately:
+    1) Sync:
+       - `python -m snowgraph.cli sync --bucket snowplow-complete-benchmarks --dest .cache/snowgraph`
+    2) Build:
+       - `python -m snowgraph.cli build --root .cache/snowgraph --out docs/benchmarks.json`
+
+  Notes on parsing & aggregation
+  - The generator understands snowbench’s Hyperfine exports: for each dataset it expects `<dataset>.json` (Hyperfine export) and `<dataset>.meta.json` (written by snowbench) in the same folder.
+  - Warmup runs are not included in Hyperfine’s `times` array, so only measured runs are graphed.
+  - Dataset size and file count are static per dataset and embedded from snowbench’s known sets.
+  - On the website, users can toggle whether to aggregate multiple identical parameter sets (same dataset, tool, version, params) or view them separately.
+
+  Static site (GitHub Pages)
+  - The static site lives in `docs/` and loads `docs/benchmarks.json`.
+  - To publish via GitHub Pages for a private repository:
+    - In repo settings → Pages: set Source = Deploy from a branch; Branch = `main` (or default), Folder = `/docs`.
+    - Ensure `docs/index.html`, `docs/app.js`, and `docs/benchmarks.json` are present on the default branch.
+    - GitHub allows Pages from private repos to be publicly accessible.

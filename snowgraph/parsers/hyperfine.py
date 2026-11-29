@@ -22,11 +22,13 @@ DATASET_META = {
     # - testdata2 — 66.4 GB, 2106 objects
     # - testdata2-x3 — 199.1 GB, 6318 objects
     # - testdata3 — 2.4 GB, 50000 objects
-    # - testdata4 — 1000 GB, 1 objects
+    # - testdata4 — 100 GB, 1 objects
     "download_bigfile-1": (9.8, 1),
     "download_testdata1": (16.8, 1201),
     "download_testdata2": (66.4, 2106),
     "download_testdata2_x3": (199.1, 6318),
+    # snowbench names download tests after the bucket, which uses a hyphen
+    "download_testdata2-x3": (199.1, 6318),
     "download_testdata3": (2.4, 50000),
     "download_testdata4": (100, 1),
 }

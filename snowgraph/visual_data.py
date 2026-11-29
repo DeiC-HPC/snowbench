@@ -32,12 +32,15 @@ def build_visual_dataset(records: List[Dict], min_runs: int = 1) -> Dict:
            "size_gib": float, "file_count": int,
            "runs_seconds": [..],
            "throughput_gib_per_s": [..],
+           "run_sessions": [..],   # session (YYYYMMDD_HHMMSS) per run, aligned with runs_seconds
+           "sessions": [..],       # sorted unique sessions in this series
            "mean_seconds": float, "mean_throughput": float
          }, ...
       ]
     }
     """
     grouped: Dict[Tuple, List[float]] = defaultdict(list)
+    sessions_for_key: Dict[Tuple, List[str]] = defaultdict(list)
     meta_for_key: Dict[Tuple, Dict] = {}
 
     datasets_meta: Dict[str, Dict] = {}
@@ -54,6 +57,7 @@ def build_visual_dataset(records: List[Dict], min_runs: int = 1) -> Dict:
 
         key = (machine, dataset, size_gib, file_count, tool, version, key_params)
         grouped[key].append(float(r["runtime_seconds"]))
+        sessions_for_key[key].append(r.get("session") or "unknown")
         if key not in meta_for_key:
             meta_for_key[key] = {
                 "machine": machine,
@@ -82,6 +86,8 @@ def build_visual_dataset(records: List[Dict], min_runs: int = 1) -> Dict:
                 **meta,
                 "runs_seconds": runs,
                 "throughput_gib_per_s": thr,
+                "run_sessions": sessions_for_key[key],
+                "sessions": sorted(set(sessions_for_key[key])),
                 "mean_seconds": mean(runs),
                 "mean_throughput": mean(thr) if thr else 0.0,
             }

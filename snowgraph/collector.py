@@ -1,8 +1,25 @@
+import re
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from .parsers.default_json import try_parse_report
 from .parsers.hyperfine import try_parse_hyperfine
+
+# Each benchmark execution writes into a timestamped folder, e.g.
+# <machine>/<test>/20261127_085450/<test>.json/<test>.json
+_SESSION_RE = re.compile(r"^\d{8}_\d{6}$")
+
+
+def _session_from_path(path: Path, root: Path) -> Optional[str]:
+    """Return the timestamped session folder name (YYYYMMDD_HHMMSS) for a report path."""
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        parts = path.parts
+    for part in parts:
+        if _SESSION_RE.match(part):
+            return part
+    return None
 
 
 def collect_reports(root: Path) -> List[Dict]:
@@ -17,6 +34,7 @@ def collect_reports(root: Path) -> List[Dict]:
         return records
 
     for path in root.rglob("*.json"):
+        session = _session_from_path(path, root)
         # Prefer hyperfine+meta pairs when available
         hf = list(try_parse_hyperfine(path))
         if hf:
@@ -33,6 +51,8 @@ def collect_reports(root: Path) -> List[Dict]:
             for rec in hf:
                 if machine and "machine" not in rec:
                     rec["machine"] = machine
+                if session and "session" not in rec:
+                    rec["session"] = session
                 records.append(rec)
             continue
         # Otherwise, attempt default JSON parser
@@ -46,6 +66,8 @@ def collect_reports(root: Path) -> List[Dict]:
                         rec["machine"] = parts[0]
                 except Exception:
                     pass
+            if session and "session" not in rec:
+                rec["session"] = session
             records.append(rec)
 
     return records

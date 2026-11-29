@@ -313,146 +313,159 @@ function renderLegendFromGroups(groups) {
     .join(' &nbsp; ');
 }
 
-function renderDatasetCard(datasetName, datasetMeta, series, mode, aggregate) {
-  const container = document.getElementById("plots");
-  container.innerHTML = "";
-
-  // Build config index for this view
-  const cfgIndex = buildConfigIndex(series);
-
-  // Group series by tool/version/FLAGS when aggregate is on; otherwise keep separate
-  const groups = new Map();
-  for (const s of series) {
+// Fill one direction's parameters box with the unique (tool, version, FLAGS) used
+// by the given series, and show/hide that direction's section accordingly.
+function renderDirectionParams(sectionId, paramsId, seriesList, cfgIndex) {
+  const section = document.getElementById(sectionId);
+  const paramsDiv = document.getElementById(paramsId);
+  if (section) section.hidden = seriesList.length === 0;
+  if (!paramsDiv) return;
+  const uniqMap = new Map();
+  for (const s of seriesList) {
     const cmd = (s.parameters && s.parameters.command) || '';
     const flagsKey = (extractPerfParams(s.tool, cmd) || 'default params').toLowerCase();
-    const baseKey = `${s.tool}__${s.version}__${flagsKey}`;
-    const gk = aggregate ? baseKey : `${baseKey}__${Math.random()}`;
-    if (!groups.has(gk)) groups.set(gk, []);
-    groups.get(gk).push(s);
+    const key = `${s.tool}|${s.version}|${flagsKey}`;
+    if (!uniqMap.has(key)) uniqMap.set(key, s);
   }
-
-  // For each group, consolidate runs (across multiple files with same meta)
-  const consolidated = [];
-  for (const [gk, arr] of groups) {
-    const base = arr[0];
-    const values = [];
-    for (const s of arr) {
-      values.push(...(mode === "throughput" ? s.throughput_gib_per_s : s.runs_seconds));
-    }
-    const key = `${base.tool}|${base.version}|${base.params_key}`;
-    const ci = cfgIndex.get(key) || { idx: 1, total: 1 };
-    const baseLabel = baseLabelFor(base.tool, base.version);
-    const label = ci.total > 1 ? `${baseLabel} • config ${ci.idx}` : `${baseLabel}`;
-    consolidated.push({
-      label,
-      color: COLORS[base.tool] || "#999",
-      values,
-      mean: values.reduce((a, b) => a + b, 0) / values.length,
-      meta: base,
-      configIndex: ci,
-    });
-  }
-
-  // Build one card with combined violins like the reference example
-  const ylabel = mode === "throughput" ? "Transfer throughput (GiB/s)" : "Runtime (seconds)";
-  const title = `${datasetName}  •  ${datasetMeta.size_gib} GiB • ${datasetMeta.file_count} files`;
-  const { card, id } = makeCard(title);
-  container.appendChild(card);
-
-  // Violin traces
-  const traces = consolidated.map((c, idx) => ({
-    type: 'violin',
-    y: c.values,
-    x: Array(c.values.length).fill(c.label),
-    name: c.label,
-    legendgroup: c.label,
-    scalegroup: 'one',
-    points: 'none',
-    box: { visible: false },
-    meanline: { visible: false },
-    opacity: 0.18,
-    line: { color: c.color },
-    fillcolor: c.color,
-    hoverinfo: 'skip',
-  }));
-
-  // Jittered scatter of individual runs
-  const scatter = consolidated.map((c) => ({
-    type: 'scatter',
-    mode: 'markers',
-    y: c.values,
-    x: c.values.map(() => c.label),
-    marker: { color: c.color, size: 6, opacity: 0.75 },
-    name: c.label + ' runs',
-    legendgroup: c.label,
-    hoverinfo: 'skip',
-  }));
-
-  // Mean diamond per tool
-  const means = consolidated.map((c) => ({
-    type: 'scatter',
-    mode: 'markers+text',
-    y: [c.mean],
-    x: [c.label],
-    marker: { color: 'red', size: 10, symbol: 'diamond-wide' },
-    text: [c.mean.toFixed(2)],
-    textposition: 'top center',
-    name: c.label + ' mean',
-    legendgroup: c.label,
-    hovertemplate: `${ylabel.split('(')[0].trim()}: %{y}<br>%{x} mean<extra></extra>`,
-  }));
-
-  // Enable hover on each individual run point instead of min/median/max markers
-  // Update scatter traces to show readable hover text per point
-  scatter.forEach((t) => {
-    t.hoverinfo = undefined;
-    t.hovertemplate = `${ylabel.split('(')[0].trim()}: %{y}<br>%{x}<extra></extra>`;
-  });
-
-  const layout = {
-    title: `${mode === 'throughput' ? 'Throughput' : 'Runtime'} — ${datasetName}`,
-    yaxis: { title: ylabel, rangemode: 'tozero' },
-    xaxis: { type: 'category' },
-    showlegend: false,
-    margin: { t: 36, r: 12, b: 40, l: 60 },
-  };
-
-  // Render mean markers last so they are on top and hoverable
-  Plotly.newPlot(id, [...traces, ...scatter, ...means], layout, { responsive: true });
-  // Ensure correct sizing after the DOM settles
-  requestAnimationFrame(() => scheduleResizeAll());
-
-  // Subtitle includes parameters and versions of tools present
-  const subtitle = document.getElementById('subtitle');
-  const metaRows = consolidated.map(c => {
-    const tool = c.meta.tool;
-    const ver = c.meta.version;
-    const cmd = (c.meta.parameters && c.meta.parameters.command) || '';
-    const flags = extractPerfParams(tool, cmd);
-    const ci = c.configIndex || { idx: 1, total: 1 };
+  const rows = Array.from(uniqMap.values()).map((s) => {
+    const cmd = (s.parameters && s.parameters.command) || '';
+    const flags = extractPerfParams(s.tool, cmd);
+    const ci = cfgIndex.get(`${s.tool}|${s.version}|${s.params_key}`) || { idx: 1, total: 1 };
     const cfgTxt = ci.total > 1 ? ` • config ${ci.idx}` : '';
-    const text = `${tool} ${ver ? `(${ver})` : ''}${cfgTxt} — ${flags}`.trim();
-    return { text, color: c.color };
+    const text = `${s.tool} ${s.version ? `(${s.version})` : ''}${cfgTxt} — ${flags}`.trim();
+    return { text, color: COLORS[s.tool] || '#999' };
   });
-  subtitle.textContent = metaRows.map(r => r.text).join('  •  ');
-
-  // Also render parameters after the graphs as requested
-  const paramsDiv = document.getElementById('params');
-  if (paramsDiv) {
-    const title = '<div style="font-weight:600; margin-bottom:6px;">Parameters used in this view</div>';
-    const body = metaRows.length
-      ? metaRows.map((r) => `<div style="margin:2px 0;">
-            <span class="legend-swatch" style="background:${r.color || '#999'}"></span>${r.text}
-          </div>`).join('')
-      : '<div class="muted">default params</div>';
-    paramsDiv.innerHTML = title + body;
-  }
-
-  // Legend: show per tool+config labels with their colors
-  renderLegendFromGroups(consolidated.map(c => ({ label: c.label, color: c.color })));
+  const title = '<div style="font-weight:600; margin-bottom:6px;">Parameters used</div>';
+  const body = rows.length
+    ? rows.map((r) => `<div style="margin:2px 0;">
+          <span class="legend-swatch" style="background:${r.color}"></span>${r.text}
+        </div>`).join('')
+    : '<div class="muted">default params</div>';
+  paramsDiv.innerHTML = title + body;
 }
 
-function renderPageForMachine(machine, data, mode, aggregate, datasetFilter = '__all__', versionFilter = '__all__') {
+// --- Sessions: one session = one benchmark execution (timestamped folder) ---
+// Marker symbols per session within a card; glyphs mirror them in the card key.
+// 'diamond' is avoided because the red diamond marks the mean.
+const SESSION_SYMBOLS = ['circle', 'triangle-up', 'square', 'x', 'star', 'pentagon', 'hexagon', 'cross'];
+const SESSION_GLYPHS = ['●', '▲', '■', '✖', '★', '⬟', '⬢', '✚'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function parseSession(ts) {
+  const m = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$/.exec(String(ts || ''));
+  if (!m) return null;
+  return { y: +m[1], mo: +m[2] - 1, d: +m[3], hh: m[4], mm: m[5] };
+}
+
+// "20261127_085450" -> "27 Nov 08:54"
+function formatSession(ts) {
+  const p = parseSession(ts);
+  if (!p) return String(ts || 'unknown');
+  return `${p.d} ${MONTHS[p.mo]} ${p.hh}:${p.mm}`;
+}
+
+// Sorted session list -> "20 Nov", "20–27 Nov", "28 Nov – 3 Dec", "28 Dec 2026 – 3 Jan 2027"
+function formatSessionRange(sessions) {
+  const ps = sessions.map(parseSession).filter(Boolean);
+  if (!ps.length) return '';
+  const a = ps[0], b = ps[ps.length - 1];
+  if (a.y !== b.y) return `${a.d} ${MONTHS[a.mo]} ${a.y} – ${b.d} ${MONTHS[b.mo]} ${b.y}`;
+  if (a.mo !== b.mo) return `${a.d} ${MONTHS[a.mo]} – ${b.d} ${MONTHS[b.mo]}`;
+  if (a.d !== b.d) return `${a.d}–${b.d} ${MONTHS[a.mo]}`;
+  return `${a.d} ${MONTHS[a.mo]}`;
+}
+
+// Session per run, aligned with runs_seconds (falls back for datasets built before sessions existed)
+function runSessionsOf(s) {
+  const n = (s.runs_seconds || []).length;
+  return Array.isArray(s.run_sessions) && s.run_sessions.length === n
+    ? s.run_sessions
+    : Array(n).fill('unknown');
+}
+
+// Keep only the runs whose session passes `keep`; returns a new series or null if empty.
+function filterSeriesRuns(s, keep) {
+  const sess = runSessionsOf(s);
+  const idx = sess.map((x, i) => i).filter((i) => keep(sess[i]));
+  if (!idx.length) return null;
+  const runSessions = idx.map((i) => sess[i]);
+  return {
+    ...s,
+    runs_seconds: idx.map((i) => s.runs_seconds[i]),
+    throughput_gib_per_s: idx.map((i) => (s.throughput_gib_per_s || [])[i]),
+    run_sessions: runSessions,
+    sessions: Array.from(new Set(runSessions)).sort(),
+  };
+}
+
+// Apply the Sessions control:
+//  - combine: unchanged
+//  - latest:  per machine+dataset, keep only the newest session (so tools are compared
+//             within the same execution)
+//  - split:   one series per session, tagged with `splitSession` so it gets its own violin
+function applySessionMode(seriesList, sessionMode) {
+  if (sessionMode === 'latest') {
+    const latest = new Map();
+    for (const s of seriesList) {
+      const k = `${s.machine}|${s.dataset}`;
+      for (const x of runSessionsOf(s)) {
+        if (!latest.has(k) || x > latest.get(k)) latest.set(k, x);
+      }
+    }
+    return seriesList
+      .map((s) => filterSeriesRuns(s, (x) => x === latest.get(`${s.machine}|${s.dataset}`)))
+      .filter(Boolean);
+  }
+  if (sessionMode === 'split') {
+    const out = [];
+    for (const s of seriesList) {
+      for (const sess of Array.from(new Set(runSessionsOf(s))).sort()) {
+        const part = filterSeriesRuns(s, (x) => x === sess);
+        if (part) out.push({ ...part, splitSession: sess });
+      }
+    }
+    return out;
+  }
+  return seriesList;
+}
+
+// Card header: title + session badge, plus an optional symbol key line.
+// badge = { text, multi }, keySessions = sorted sessions to list with their marker glyphs.
+function setCardHeader(card, titleText, badge, keySessions) {
+  const h = card.firstChild;
+  h.className = 'card-title';
+  h.textContent = titleText;
+  if (badge) {
+    const b = document.createElement('span');
+    b.className = 'session-badge' + (badge.multi ? ' multi' : '');
+    b.textContent = badge.text;
+    if (badge.tooltip) b.title = badge.tooltip;
+    h.appendChild(b);
+  }
+  if (keySessions && keySessions.length > 1) {
+    const key = document.createElement('div');
+    key.className = 'session-key';
+    key.innerHTML = keySessions
+      .map((x, i) => `<span>${SESSION_GLYPHS[i % SESSION_GLYPHS.length]} ${formatSession(x)}</span>`)
+      .join('');
+    h.appendChild(key);
+  }
+}
+
+// Y axis that always leaves room above the highest value for the mean label.
+// Keeps autorange (so violins are still fully included) but forces the range
+// to reach at least 15% above the largest data point.
+function yAxisWithHeadroom(title, consolidated) {
+  let maxY = 0;
+  for (const c of consolidated) {
+    for (const v of c.values) if (isFinite(v) && v > maxY) maxY = v;
+  }
+  const axis = { title, rangemode: 'tozero' };
+  if (maxY > 0) axis.autorangeoptions = { include: [0, maxY * 1.15] };
+  return axis;
+}
+
+function renderPageForMachine(machine, data, mode, datasetFilter = '__all__', versionFilter = '__all__', sessionMode = 'combine') {
   const containerUp = document.getElementById('plots');
   const containerDown = document.getElementById('plots_download');
   if (containerUp) containerUp.innerHTML = '';
@@ -467,6 +480,8 @@ function renderPageForMachine(machine, data, mode, aggregate, datasetFilter = '_
       return true; // keep other tools
     });
   }
+  // Combine / latest-only / split runs by session (benchmark execution)
+  seriesOnMachine = applySessionMode(seriesOnMachine, sessionMode);
   // When a specific snowcopy version is selected, only consider datasets that
   // still have at least one snowcopy series after the filter above
   let datasetsWithSnowcopy = null;
@@ -489,9 +504,8 @@ function renderPageForMachine(machine, data, mode, aggregate, datasetFilter = '_
     byDs.get(s.dataset).push(s);
   }
 
-  // Build legend and config index from all series that will be rendered
+  // All series that will be rendered (used for the legend)
   const allSeries = Array.from(byDs.values()).flat();
-  const cfgIndexAll = buildConfigIndex(allSeries);
 
   // Prepare rendering blocks: first collect all uploads for all datasets, then downloads
   const blocksUp = [];
@@ -515,14 +529,21 @@ function renderPageForMachine(machine, data, mode, aggregate, datasetFilter = '_
     }
   }
 
+  // Config numbering is per direction: "config 1/2" only distinguishes differing
+  // parameters within the same section (upload or download).
+  const cfgIndexByDir = {
+    upload: buildConfigIndex(blocksUp.flatMap(b => b.arr)),
+    download: buildConfigIndex(blocksDown.flatMap(b => b.arr)),
+  };
+
   function renderBlock(intoEl, ds, meta, arr, dirLabel) {
-    // Group series by tool/version/FLAGS when aggregate is on; otherwise keep separate
+    // Group series by tool/version/FLAGS (+ session in split mode)
     const groups = new Map();
     for (const s of arr) {
       const cmd = (s.parameters && s.parameters.command) || '';
       const flagsKey = (extractPerfParams(s.tool, cmd) || 'default params').toLowerCase();
-      const baseKey = `${s.tool}__${s.version}__${flagsKey}`;
-      const gk = aggregate ? baseKey : `${baseKey}__${Math.random()}`;
+      const baseKey = `${s.tool}__${s.version}__${flagsKey}__${s.splitSession || ''}`;
+      const gk = baseKey;
       if (!groups.has(gk)) groups.set(gk, []);
       groups.get(gk).push(s);
     }
@@ -530,17 +551,21 @@ function renderPageForMachine(machine, data, mode, aggregate, datasetFilter = '_
     for (const [gk, arr2] of groups) {
       const base = arr2[0];
       const values = [];
+      const sessions = [];
       for (const s of arr2) {
         values.push(...(mode === 'throughput' ? s.throughput_gib_per_s : s.runs_seconds));
+        sessions.push(...runSessionsOf(s));
       }
       const key = `${base.tool}|${base.version}|${base.params_key}`;
-      const ci = cfgIndexAll.get(key) || { idx: 1, total: 1 };
+      const ci = cfgIndexByDir[dirLabel].get(key) || { idx: 1, total: 1 };
       const baseLabel = baseLabelFor(base.tool, base.version);
-      const label = ci.total > 1 ? `${baseLabel} • config ${ci.idx}` : `${baseLabel}`;
+      let label = ci.total > 1 ? `${baseLabel} • config ${ci.idx}` : `${baseLabel}`;
+      if (base.splitSession) label += ` • ${formatSession(base.splitSession)}`;
       consolidated.push({
         label,
         color: COLORS[base.tool] || '#999',
         values,
+        sessions,
         mean: values.reduce((a, b) => a + b, 0) / values.length,
         meta: base,
         configIndex: ci,
@@ -550,7 +575,25 @@ function renderPageForMachine(machine, data, mode, aggregate, datasetFilter = '_
     const dirSuffix = dirLabel ? ` — ${dirLabel[0].toUpperCase()}${dirLabel.slice(1)}` : '';
     const title = `${ds}  •  ${meta.size_gib} GiB • ${meta.file_count} files`;
     const { card, id } = makeCard(title);
-    if (dirLabel) card.firstChild.textContent = `${title}${dirSuffix}`;
+
+    // Sessions in this card: badge always says which/how many; marker symbols tell them apart
+    const cardSessions = Array.from(new Set(consolidated.flatMap((c) => c.sessions))).sort();
+    const symbolOf = (x) => SESSION_SYMBOLS[cardSessions.indexOf(x) % SESSION_SYMBOLS.length];
+    // Runs per plotted group (per tool; per tool+session in split mode): "n=20" or "n=18–20" if uneven
+    const counts = consolidated.map((c) => c.values.length);
+    const nMin = Math.min(...counts), nMax = Math.max(...counts);
+    const nText = `n=${nMin === nMax ? nMin : `${nMin}–${nMax}`} per ${sessionMode === 'split' ? 'session' : 'tool'}`;
+    const multi = cardSessions.length > 1;
+    const badge = {
+      text: multi
+        ? `${cardSessions.length} sessions ${sessionMode === 'split' ? 'side by side' : 'combined'} · ${formatSessionRange(cardSessions)} · ${nText}`
+        : `1 session · ${formatSession(cardSessions[0])} · ${nText}`,
+      multi: multi && sessionMode !== 'split',
+      tooltip: multi
+        ? 'This plot contains runs from several benchmark executions:\n' + cardSessions.map(formatSession).join('\n')
+        : '',
+    };
+    setCardHeader(card, `${title}${dirSuffix}`, badge, cardSessions);
     intoEl.appendChild(card);
     const traces = consolidated.map((c) => ({
       type: 'violin', y: c.values, x: Array(c.values.length).fill(c.label), name: c.label,
@@ -560,27 +603,24 @@ function renderPageForMachine(machine, data, mode, aggregate, datasetFilter = '_
     }));
     const scatter = consolidated.map((c) => ({
       type: 'scatter', mode: 'markers', y: c.values, x: c.values.map(() => c.label),
-      marker: { color: c.color, size: 6, opacity: 0.75 }, name: c.label + ' runs', legendgroup: c.label,
-      hovertemplate: `${ylabel.split('(')[0].trim()}: %{y}<br>%{x}<extra></extra>`,
+      marker: { color: c.color, size: 7, opacity: 0.75, symbol: c.sessions.map(symbolOf) },
+      customdata: c.sessions.map(formatSession),
+      name: c.label + ' runs', legendgroup: c.label,
+      hovertemplate: `${ylabel.split('(')[0].trim()}: %{y}<br>%{x}<br>Session: %{customdata}<extra></extra>`,
     }));
     const means = consolidated.map((c) => ({
       type: 'scatter', mode: 'markers+text', y: [c.mean], x: [c.label],
       marker: { color: 'red', size: 10, symbol: 'diamond-wide' }, text: [c.mean.toFixed(2)],
-      textposition: 'top center', name: c.label + ' mean', legendgroup: c.label,
-      hovertemplate: `${ylabel.split('(')[0].trim()}: %{y}<br>%{x} mean<extra></extra>`,
+      textposition: 'top center', cliponaxis: false, name: c.label + ' mean', legendgroup: c.label,
+      hovertemplate: `${ylabel.split('(')[0].trim()}: %{y}<br>%{x} mean of ${c.values.length} runs<extra></extra>`,
     }));
     const layout = {
       title: `${mode === 'throughput' ? 'Throughput' : 'Runtime'} — ${ds}${dirSuffix}`,
-      yaxis: { title: ylabel, rangemode: 'tozero' }, xaxis: { type: 'category' }, showlegend: false,
+      yaxis: yAxisWithHeadroom(ylabel, consolidated), xaxis: { type: 'category' }, showlegend: false,
       margin: { t: 36, r: 12, b: 40, l: 60 },
     };
     Plotly.newPlot(id, [...traces, ...scatter, ...means], layout, { responsive: true });
     requestAnimationFrame(() => scheduleResizeAll());
-  }
-
-  // First render all uploads into the top container
-  for (const blk of blocksUp) {
-    renderBlock(containerUp, blk.ds, blk.meta, blk.arr, blk.dir);
   }
 
   // Subtitle + Parameters: build consolidated list of unique (tool, version, FLAGS)
@@ -591,44 +631,32 @@ function renderPageForMachine(machine, data, mode, aggregate, datasetFilter = '_
     const key = `${s.tool}|${s.version}|${flagsKey}`;
     if (!uniqMap.has(key)) uniqMap.set(key, s);
   }
-  const metaRows = Array.from(uniqMap.values()).map((s) => {
-    const cmd = (s.parameters && s.parameters.command) || '';
-    const flags = extractPerfParams(s.tool, cmd);
-    const ci = cfgIndexAll.get(`${s.tool}|${s.version}|${s.params_key}`) || { idx: 1, total: 1 };
-    const cfgTxt = ci.total > 1 ? ` • config ${ci.idx}` : '';
-    const text = `${s.tool} ${s.version ? `(${s.version})` : ''}${cfgTxt} — ${flags}`.trim();
-    const color = COLORS[s.tool] || '#999';
-    return { text, color };
-  });
-
   const subtitle = document.getElementById('subtitle');
   const ctx = `Machine: ${machine} — ${datasetFilter === '__all__' ? 'All datasets' : 'Dataset: ' + datasetFilter}`;
   subtitle.textContent = ctx;
 
-  const paramsDiv = document.getElementById('params');
-  if (paramsDiv) {
-    const title = '<div style="font-weight:600; margin-bottom:6px;">Parameters used in this view</div>';
-    const body = metaRows.length
-      ? metaRows.map((r) => `<div style="margin:2px 0;">
-            <span class="legend-swatch" style="background:${r.color || '#999'}"></span>${r.text}
-          </div>`).join('')
-      : '<div class="muted">default params</div>';
-    paramsDiv.innerHTML = title + body;
+  renderDirectionParams('section_upload', 'params_upload', blocksUp.flatMap(b => b.arr), cfgIndexByDir.upload);
+  renderDirectionParams('section_download', 'params_download', blocksDown.flatMap(b => b.arr), cfgIndexByDir.download);
+
+  // Render plots after sections are shown/hidden so Plotly sizes them correctly
+  for (const blk of blocksUp) {
+    renderBlock(containerUp, blk.ds, blk.meta, blk.arr, blk.dir);
+  }
+  for (const blk of blocksDown) {
+    renderBlock(containerDown, blk.ds, blk.meta, blk.arr, blk.dir);
   }
 
   // Legend for multi-card (per-machine) view based on all series/configs
-  const legendGroups = Array.from(uniqMap.values()).map((s) => {
-    const key = `${s.tool}|${s.version}|${s.params_key}`;
-    const ci = cfgIndexAll.get(key) || { idx: 1, total: 1 };
-    const baseLabel = s.version || s.tool;
-    const label = ci.total > 1 ? `${baseLabel} • config ${ci.idx}` : `${baseLabel}`;
-    return { label, color: COLORS[s.tool] || '#999' };
-  });
+  // Legend shows tool/version only; config numbers are explained per section
+  const legendGroups = Array.from(uniqMap.values()).map((s) => ({
+    label: baseLabelFor(s.tool, s.version),
+    color: COLORS[s.tool] || '#999',
+  }));
   renderLegendFromGroups(legendGroups);
 }
 
 // --- Aggregate across all machines: each datapoint = per-machine mean ---
-function renderPageForAllMachines(data, mode, aggregate, datasetFilter = '__all__', versionFilter = '__all__') {
+function renderPageForAllMachines(data, mode, datasetFilter = '__all__', versionFilter = '__all__', sessionMode = 'combine') {
   const containerUp = document.getElementById('plots');
   const containerDown = document.getElementById('plots_download');
   if (containerUp) containerUp.innerHTML = '';
@@ -642,6 +670,8 @@ function renderPageForAllMachines(data, mode, aggregate, datasetFilter = '__all_
   if (versionFilter && versionFilter !== '__all__') {
     all = all.filter(s => (s.tool !== 'snowcopy') || (s.version === versionFilter));
   }
+  // 'Side by side' is not offered here (points are per-machine means); latest-only applies per machine
+  all = applySessionMode(all, sessionMode === 'latest' ? 'latest' : 'combine');
 
   // If a specific snowcopy version is selected, only include datasets that still
   // have at least one snowcopy series after filtering (to avoid showing only other tools)
@@ -658,9 +688,8 @@ function renderPageForAllMachines(data, mode, aggregate, datasetFilter = '__all_
     byDs.get(s.dataset).push(s);
   }
 
-  // Build legend and config index from all series that will be rendered
+  // All series that will be rendered (used for the legend)
   const allSeries = Array.from(byDs.values()).flat();
-  const cfgIndexAll = buildConfigIndex(allSeries);
 
   // Prepare blocks per dataset, but render uploads first globally, then downloads after params
   const blocksUp = [];
@@ -684,42 +713,58 @@ function renderPageForAllMachines(data, mode, aggregate, datasetFilter = '__all_
     }
   }
 
+  // Config numbering is per direction: "config 1/2" only distinguishes differing
+  // parameters within the same section (upload or download).
+  const cfgIndexByDir = {
+    upload: buildConfigIndex(blocksUp.flatMap(b => b.arr)),
+    download: buildConfigIndex(blocksDown.flatMap(b => b.arr)),
+  };
+
   function renderBlock(intoEl, blk) {
-    // Group series by tool/version/FLAGS (optionally aggregate duplicates)
+    // Group series by tool/version/FLAGS
     const groups = new Map();
     for (const s of blk.arr) {
       const cmd = (s.parameters && s.parameters.command) || '';
       const flagsKey = (extractPerfParams(s.tool, cmd) || 'default params').toLowerCase();
       const baseKey = `${s.tool}__${s.version}__${flagsKey}`;
-      const gk = aggregate ? baseKey : `${baseKey}__${Math.random()}`;
+      const gk = baseKey;
       if (!groups.has(gk)) groups.set(gk, []);
       groups.get(gk).push(s);
     }
 
     // For each group, compute values as per-machine means
     const consolidated = [];
+    const machineSessions = new Map(); // machine -> Set(sessions) across this card
     for (const [gk, arr] of groups) {
       const base = arr[0];
       const perMachine = new Map();
+      const perMachineSessions = new Map();
       for (const s of arr) {
         const vals = (mode === 'throughput') ? (s.throughput_gib_per_s || []) : (s.runs_seconds || []);
         if (!perMachine.has(s.machine)) perMachine.set(s.machine, []);
         perMachine.get(s.machine).push(...vals);
+        if (!perMachineSessions.has(s.machine)) perMachineSessions.set(s.machine, new Set());
+        runSessionsOf(s).forEach((x) => perMachineSessions.get(s.machine).add(x));
       }
       const values = [];
+      const hoverInfo = [];
       for (const [mach, vals] of perMachine) {
         if (!vals.length) continue;
         const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
         values.push(mean);
+        const sess = Array.from(perMachineSessions.get(mach)).sort();
+        hoverInfo.push(`${mach} · mean of ${vals.length} runs from ${sess.length} session${sess.length > 1 ? 's' : ''} (${sess.map(formatSession).join(', ')})`);
+        machineSessions.set(mach, new Set([...(machineSessions.get(mach) || []), ...sess]));
       }
       const key = `${base.tool}|${base.version}|${base.params_key}`;
-      const ci = cfgIndexAll.get(key) || { idx: 1, total: 1 };
+      const ci = cfgIndexByDir[blk.dir].get(key) || { idx: 1, total: 1 };
       const baseLabel = baseLabelFor(base.tool, base.version);
       const label = ci.total > 1 ? `${baseLabel} • config ${ci.idx}` : `${baseLabel}`;
       consolidated.push({
         label,
         color: COLORS[base.tool] || '#999',
         values,
+        hoverInfo,
         mean: values.length ? values.reduce((a, b) => a + b, 0) / values.length : NaN,
         meta: base,
         configIndex: ci,
@@ -730,7 +775,19 @@ function renderPageForAllMachines(data, mode, aggregate, datasetFilter = '__all_
     const dirSuffix = blk.dir ? ` — ${blk.dir[0].toUpperCase()}${blk.dir.slice(1)}` : '';
     const title = `${blk.ds}  •  ${blk.meta.size_gib} GiB • ${blk.meta.file_count} files`;
     const { card, id } = makeCard(title);
-    if (blk.dir) card.firstChild.textContent = `${title}${dirSuffix}`;
+
+    // Badge: how many sessions feed this card, and whether any machine's mean pools several
+    const allSess = Array.from(new Set([...machineSessions.values()].flatMap((x) => [...x]))).sort();
+    const pooled = [...machineSessions.entries()].filter(([, x]) => x.size > 1).map(([m]) => m);
+    const nMach = machineSessions.size;
+    const badge = {
+      text: `${allSess.length} session${allSess.length > 1 ? 's' : ''} on ${nMach} machine${nMach > 1 ? 's' : ''} · ${formatSessionRange(allSess)}`
+        + (pooled.length ? ` · combined on ${pooled.join(', ')}` : ''),
+      multi: pooled.length > 0,
+      tooltip: [...machineSessions.entries()]
+        .map(([m, x]) => `${m}: ${[...x].sort().map(formatSession).join(', ')}`).join('\n'),
+    };
+    setCardHeader(card, `${title}${dirSuffix}`, badge, null);
     intoEl.appendChild(card);
 
     const traces = consolidated.map((c) => ({
@@ -742,25 +799,23 @@ function renderPageForAllMachines(data, mode, aggregate, datasetFilter = '__all_
     const scatter = consolidated.map((c) => ({
       type: 'scatter', mode: 'markers', y: c.values, x: c.values.map(() => c.label),
       marker: { color: c.color, size: 7, opacity: 0.9 }, name: c.label + ' per-machine mean', legendgroup: c.label,
-      hovertemplate: `${ylabel.split('(')[0].trim()}: %{y}<br>%{x}<extra></extra>`,
+      customdata: c.hoverInfo,
+      hovertemplate: `${ylabel.split('(')[0].trim()}: %{y}<br>%{x}<br>%{customdata}<extra></extra>`,
     }));
     const means = consolidated.map((c) => ({
       type: 'scatter', mode: 'markers+text', y: [c.mean], x: [c.label],
       marker: { color: 'red', size: 10, symbol: 'diamond-wide' }, text: [isFinite(c.mean) ? c.mean.toFixed(2) : '–'],
-      textposition: 'top center', name: c.label + ' overall mean', legendgroup: c.label,
+      textposition: 'top center', cliponaxis: false, name: c.label + ' overall mean', legendgroup: c.label,
       hovertemplate: `${ylabel.split('(')[0].trim()}: %{y}<br>%{x} mean<extra></extra>`,
     }));
     const layout = {
       title: `${mode === 'throughput' ? 'Throughput' : 'Runtime'} — ${blk.ds} (per-machine means)${dirSuffix}`,
-      yaxis: { title: ylabel, rangemode: 'tozero' }, xaxis: { type: 'category' }, showlegend: false,
+      yaxis: yAxisWithHeadroom(ylabel, consolidated), xaxis: { type: 'category' }, showlegend: false,
       margin: { t: 36, r: 12, b: 40, l: 60 },
     };
     Plotly.newPlot(id, [...traces, ...scatter, ...means], layout, { responsive: true });
     requestAnimationFrame(() => scheduleResizeAll());
   }
-
-  // Render uploads at the top
-  for (const blk of blocksUp) renderBlock(containerUp, blk);
 
   // Subtitle
   const subtitle = document.getElementById('subtitle');
@@ -774,37 +829,19 @@ function renderPageForAllMachines(data, mode, aggregate, datasetFilter = '__all_
     const key = `${s.tool}|${s.version}|${flagsKey}`;
     if (!uniqMap.has(key)) uniqMap.set(key, s);
   }
-  const metaRowsAll = Array.from(uniqMap.values()).map((s) => {
-    const cmd = (s.parameters && s.parameters.command) || '';
-    const flags = extractPerfParams(s.tool, cmd);
-    const ci = cfgIndexAll.get(`${s.tool}|${s.version}|${s.params_key}`) || { idx: 1, total: 1 };
-    const cfgTxt = ci.total > 1 ? ` • config ${ci.idx}` : '';
-    const text = `${s.tool} ${s.version ? `(${s.version})` : ''}${cfgTxt} — ${flags}`.trim();
-    const color = COLORS[s.tool] || '#999';
-    return { text, color };
-  });
-  const paramsDiv = document.getElementById('params');
-  if (paramsDiv) {
-    const title = '<div style="font-weight:600; margin-bottom:6px;">Parameters used in this view</div>';
-    const body = metaRowsAll.length
-      ? metaRowsAll.map((r) => `<div style="margin:2px 0;">
-            <span class="legend-swatch" style="background:${r.color || '#999'}"></span>${r.text}
-          </div>`).join('')
-      : '<div class="muted">default params</div>';
-    paramsDiv.innerHTML = title + body;
-  }
+  renderDirectionParams('section_upload', 'params_upload', blocksUp.flatMap(b => b.arr), cfgIndexByDir.upload);
+  renderDirectionParams('section_download', 'params_download', blocksDown.flatMap(b => b.arr), cfgIndexByDir.download);
 
-  // Render downloads under the parameters
+  // Render plots after sections are shown/hidden so Plotly sizes them correctly
+  for (const blk of blocksUp) renderBlock(containerUp, blk);
   for (const blk of blocksDown) renderBlock(containerDown, blk);
 
   // Legend for all-machines view
-  const legendGroups = Array.from(uniqMap.values()).map((s) => {
-    const key = `${s.tool}|${s.version}|${s.params_key}`;
-    const ci = cfgIndexAll.get(key) || { idx: 1, total: 1 };
-    const baseLabel = baseLabelFor(s.tool, s.version);
-    const label = ci.total > 1 ? `${baseLabel} • config ${ci.idx}` : `${baseLabel}`;
-    return { label, color: COLORS[s.tool] || '#999' };
-  });
+  // Legend shows tool/version only; config numbers are explained per section
+  const legendGroups = Array.from(uniqMap.values()).map((s) => ({
+    label: baseLabelFor(s.tool, s.version),
+    color: COLORS[s.tool] || '#999',
+  }));
   renderLegendFromGroups(legendGroups);
 }
 
@@ -817,9 +854,9 @@ async function init() {
   // Initially populate datasets for the first machine
   const machineSel = document.getElementById('machine');
   const modeSel = document.getElementById('mode');
-  const aggChk = document.getElementById('aggregate');
   const datasetSel = document.getElementById('dataset');
   const versionSel = document.getElementById('version');
+  const sessionsSel = document.getElementById('sessions');
 
   function refreshDatasetsForMachine() {
     const m = machineSel.value;
@@ -851,12 +888,22 @@ async function init() {
     const m = machineSel.value;
     const ds = datasetSel.value || '__all__';
     const mode = modeSel.value;
-    const aggregate = aggChk.checked;
     const ver = versionSel ? versionSel.value : undefined;
-    if (m === '__all_machines_means__') {
-      renderPageForAllMachines(data, mode, aggregate, ds, ver);
+    // 'Side by side' only makes sense per machine (all-machines points are per-machine means)
+    const allMachines = m === '__all_machines_means__';
+    let sessionMode = sessionsSel ? sessionsSel.value : 'combine';
+    if (sessionsSel) {
+      const splitOpt = sessionsSel.querySelector('option[value="split"]');
+      if (splitOpt) splitOpt.disabled = allMachines;
+      if (allMachines && sessionMode === 'split') {
+        sessionsSel.value = 'combine';
+        sessionMode = 'combine';
+      }
+    }
+    if (allMachines) {
+      renderPageForAllMachines(data, mode, ds, ver, sessionMode);
     } else {
-      renderPageForMachine(m, data, mode, aggregate, ds, ver);
+      renderPageForMachine(m, data, mode, ds, ver, sessionMode);
     }
     // After rendering multiple cards, run a debounced global resize
     scheduleResizeAll();
@@ -864,8 +911,8 @@ async function init() {
   machineSel.addEventListener('change', () => { refreshDatasetsForMachine(); refreshVersions(); refresh(); });
   datasetSel.addEventListener('change', () => { refreshVersions(); refresh(); });
   modeSel.addEventListener('change', refresh);
-  aggChk.addEventListener('change', refresh);
   if (versionSel) versionSel.addEventListener('change', refresh);
+  if (sessionsSel) sessionsSel.addEventListener('change', refresh);
 
   if (machines.length > 0) {
     machineSel.selectedIndex = 0;

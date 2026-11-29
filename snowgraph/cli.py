@@ -6,6 +6,7 @@ from pathlib import Path
 from .s3_sync import sync_public_bucket
 from .collector import collect_reports
 from .visual_data import build_visual_dataset
+from .sanitize import sanitize_for_publication
 
 
 def _positive_float(s: str) -> float:
@@ -81,6 +82,8 @@ def main(argv=None) -> int:
         out = Path(args.out)
         records = collect_reports(root)
         dataset = build_visual_dataset(records, min_runs=args.min_runs)
+        # Never publish OS/kernel details from the benchmark metadata
+        dataset = sanitize_for_publication(dataset, root)
         out.parent.mkdir(parents=True, exist_ok=True)
         with out.open("w", encoding="utf-8") as f:
             json.dump(dataset, f, indent=2)
@@ -92,6 +95,8 @@ def main(argv=None) -> int:
         sync_public_bucket(args.bucket, args.prefix, dest)
         records = collect_reports(dest)
         dataset = build_visual_dataset(records, min_runs=args.min_runs)
+        # Never publish OS/kernel details from the benchmark metadata
+        dataset = sanitize_for_publication(dataset, dest)
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         with out.open("w", encoding="utf-8") as f:

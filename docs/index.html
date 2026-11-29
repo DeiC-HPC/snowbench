@@ -62,6 +62,9 @@
             <option value="split">Side by side</option>
           </select>
         </label>
+        <label title="Drops each tool's slowest 25% of runs (longest runtime / lowest throughput) before plotting">
+          <input type="checkbox" id="trim_slowest" autocomplete="off" /> Exclude slowest 25% per tool
+        </label>
         <span id="legend"></span>
       </div>
       <div class="muted">All measured runs shown • Red diamond = average</div>

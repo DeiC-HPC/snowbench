@@ -386,7 +386,27 @@ function runSessionsOf(s) {
 // Keep only the runs whose session passes `keep`; returns a new series or null if empty.
 function filterSeriesRuns(s, keep) {
   const sess = runSessionsOf(s);
-  const idx = sess.map((x, i) => i).filter((i) => keep(sess[i]));
+  return keepRuns(s, sess.map((x, i) => i).filter((i) => keep(sess[i])));
+}
+
+// Drop the slowest `fraction` of runs (longest runtime = lowest throughput) from each series.
+// Rounds down, so at most `fraction` is removed (10 runs -> 2 dropped, 20 runs -> 5 dropped).
+const TRIM_FRACTION = 0.25;
+function excludeSlowestRuns(seriesList, fraction = TRIM_FRACTION) {
+  return seriesList
+    .map((s) => {
+      const t = s.runs_seconds || [];
+      const drop = Math.floor(t.length * fraction);
+      if (!drop) return s;
+      const fastestFirst = t.map((x, i) => i).sort((a, b) => t[a] - t[b]);
+      return keepRuns(s, fastestFirst.slice(0, t.length - drop).sort((a, b) => a - b));
+    })
+    .filter(Boolean);
+}
+
+// New series containing only the runs at the given indices (null if none).
+function keepRuns(s, idx) {
+  const sess = runSessionsOf(s);
   if (!idx.length) return null;
   const runSessions = idx.map((i) => sess[i]);
   return {
@@ -465,7 +485,7 @@ function yAxisWithHeadroom(title, consolidated) {
   return axis;
 }
 
-function renderPageForMachine(machine, data, mode, datasetFilter = '__all__', versionFilter = '__all__', sessionMode = 'combine') {
+function renderPageForMachine(machine, data, mode, datasetFilter = '__all__', versionFilter = '__all__', sessionMode = 'combine', trimSlowest = false) {
   const containerUp = document.getElementById('plots');
   const containerDown = document.getElementById('plots_download');
   if (containerUp) containerUp.innerHTML = '';
@@ -482,6 +502,8 @@ function renderPageForMachine(machine, data, mode, datasetFilter = '__all__', ve
   }
   // Combine / latest-only / split runs by session (benchmark execution)
   seriesOnMachine = applySessionMode(seriesOnMachine, sessionMode);
+  // Optionally drop each tool's slowest runs (after session selection, so it applies per plotted series)
+  if (trimSlowest) seriesOnMachine = excludeSlowestRuns(seriesOnMachine);
   // When a specific snowcopy version is selected, only consider datasets that
   // still have at least one snowcopy series after the filter above
   let datasetsWithSnowcopy = null;
@@ -582,7 +604,8 @@ function renderPageForMachine(machine, data, mode, datasetFilter = '__all__', ve
     // Runs per plotted group (per tool; per tool+session in split mode): "n=20" or "n=18–20" if uneven
     const counts = consolidated.map((c) => c.values.length);
     const nMin = Math.min(...counts), nMax = Math.max(...counts);
-    const nText = `n=${nMin === nMax ? nMin : `${nMin}–${nMax}`} per ${sessionMode === 'split' ? 'session' : 'tool'}`;
+    const nText = `n=${nMin === nMax ? nMin : `${nMin}–${nMax}`} per ${sessionMode === 'split' ? 'session' : 'tool'}`
+      + (trimSlowest ? ` · slowest ${TRIM_FRACTION * 100}% excluded` : '');
     const multi = cardSessions.length > 1;
     const badge = {
       text: multi
@@ -656,7 +679,7 @@ function renderPageForMachine(machine, data, mode, datasetFilter = '__all__', ve
 }
 
 // --- Aggregate across all machines: each datapoint = per-machine mean ---
-function renderPageForAllMachines(data, mode, datasetFilter = '__all__', versionFilter = '__all__', sessionMode = 'combine') {
+function renderPageForAllMachines(data, mode, datasetFilter = '__all__', versionFilter = '__all__', sessionMode = 'combine', trimSlowest = false) {
   const containerUp = document.getElementById('plots');
   const containerDown = document.getElementById('plots_download');
   if (containerUp) containerUp.innerHTML = '';
@@ -672,6 +695,8 @@ function renderPageForAllMachines(data, mode, datasetFilter = '__all__', version
   }
   // 'Side by side' is not offered here (points are per-machine means); latest-only applies per machine
   all = applySessionMode(all, sessionMode === 'latest' ? 'latest' : 'combine');
+  // Optionally drop each tool's slowest runs per machine, before per-machine means are taken
+  if (trimSlowest) all = excludeSlowestRuns(all);
 
   // If a specific snowcopy version is selected, only include datasets that still
   // have at least one snowcopy series after filtering (to avoid showing only other tools)
@@ -782,7 +807,8 @@ function renderPageForAllMachines(data, mode, datasetFilter = '__all__', version
     const nMach = machineSessions.size;
     const badge = {
       text: `${allSess.length} session${allSess.length > 1 ? 's' : ''} on ${nMach} machine${nMach > 1 ? 's' : ''} · ${formatSessionRange(allSess)}`
-        + (pooled.length ? ` · combined on ${pooled.join(', ')}` : ''),
+        + (pooled.length ? ` · combined on ${pooled.join(', ')}` : '')
+        + (trimSlowest ? ` · slowest ${TRIM_FRACTION * 100}% excluded` : ''),
       multi: pooled.length > 0,
       tooltip: [...machineSessions.entries()]
         .map(([m, x]) => `${m}: ${[...x].sort().map(formatSession).join(', ')}`).join('\n'),
@@ -857,6 +883,9 @@ async function init() {
   const datasetSel = document.getElementById('dataset');
   const versionSel = document.getElementById('version');
   const sessionsSel = document.getElementById('sessions');
+  const trimChk = document.getElementById('trim_slowest');
+  // Always start with all runs shown; browsers may otherwise restore the last state on reload
+  if (trimChk) trimChk.checked = false;
 
   function refreshDatasetsForMachine() {
     const m = machineSel.value;
@@ -900,10 +929,11 @@ async function init() {
         sessionMode = 'combine';
       }
     }
+    const trimSlowest = !!(trimChk && trimChk.checked);
     if (allMachines) {
-      renderPageForAllMachines(data, mode, ds, ver, sessionMode);
+      renderPageForAllMachines(data, mode, ds, ver, sessionMode, trimSlowest);
     } else {
-      renderPageForMachine(m, data, mode, ds, ver, sessionMode);
+      renderPageForMachine(m, data, mode, ds, ver, sessionMode, trimSlowest);
     }
     // After rendering multiple cards, run a debounced global resize
     scheduleResizeAll();
@@ -913,6 +943,7 @@ async function init() {
   modeSel.addEventListener('change', refresh);
   if (versionSel) versionSel.addEventListener('change', refresh);
   if (sessionsSel) sessionsSel.addEventListener('change', refresh);
+  if (trimChk) trimChk.addEventListener('change', refresh);
 
   if (machines.length > 0) {
     machineSel.selectedIndex = 0;

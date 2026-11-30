@@ -35,6 +35,10 @@ TEST_DATA_DIR_X3 = BASE_DIR / "testData2_x3"
 TEST_DATA3_DIR = BASE_DIR / "testData3"
 TEST_DATA4_DIR = BASE_DIR / "testData4"
 REPORTS_DIR = BASE_DIR / "reports"
+# Local copy of everything uploaded to the results bucket, same layout as the bucket:
+# <machine>/<test>/<timestamp>/<files> + manifest.json. Used by `--mode reupload`.
+UPLOAD_ARCHIVE_DIR = BASE_DIR / "uploaded_results"
+RESULTS_BUCKET = "snowplow-complete-benchmarks"
 SNOWPLOW_DIR = BASE_DIR / "snowplow"
 SNOWCOPY_DIR = BASE_DIR / "snowcopy"
 # Default bucket base for tests; actual bucket name is computed per-deployment as
@@ -101,6 +105,7 @@ class BenchmarkingApp:
         self._last_commands: list[str] | None = None
         self._last_test_name: str | None = None
         self._last_report_dir: Path | None = None
+        self._last_failure_reason: str | None = None
 
     # ---------------------- Snowcopy releases handling ----------------------
     def _http_get_json(self, url: str) -> list[dict] | dict | None:
@@ -1940,6 +1945,123 @@ class BenchmarkingApp:
             versions[base] = info or "<unknown>"
         return versions
 
+    # ---------------------- Snowcopy release verification ----------------------
+    def verify_snowcopy_release(self, binary_path: str | Path) -> dict | None:
+        """Check that a snowcopy binary is byte-identical to a published GitHub release asset.
+
+        Any published (non-draft) release counts, including ones marked as pre-release on
+        GitHub (all Snowcopy releases so far carry that flag). The binary's SHA-256 is
+        compared with release assets: directly via the asset's `digest` when the asset is
+        the bare binary, otherwise by downloading the asset and hashing the snowcopy binary
+        inside it. Returns release details on a match, None otherwise.
+        """
+        cache = getattr(self, "_snowcopy_release_cache", None)
+        if cache is None:
+            cache = self._snowcopy_release_cache = {}
+        p = Path(binary_path).resolve()
+        if str(p) in cache:
+            return cache[str(p)]
+
+        try:
+            local_sha = self._sha256_of_file(p)
+        except Exception as e:
+            print(f"Could not hash snowcopy binary {p}: {e}")
+            return None
+
+        releases = [r for r in self.get_snowcopy_releases() if not r.get("draft")]
+        if not releases:
+            print("Could not fetch Snowcopy releases from GitHub; unable to verify the snowcopy binary.")
+            return None  # not cached: a network hiccup shouldn't stick for the whole session
+
+        # If the filename names a release (snowcopy-<tag>[.exe]), only that release is checked
+        stem = p.name[:-4] if p.name.lower().endswith(".exe") else p.name
+        hinted_tag = stem[len("snowcopy-"):] if stem.lower().startswith("snowcopy-") else None
+        if hinted_tag:
+            hinted = [r for r in releases if (r.get("tag_name") or "").replace("/", "-") == hinted_tag]
+            if hinted:
+                releases = hinted
+
+        result = None
+        for rel in releases:
+            for asset in rel.get("assets") or []:
+                name = asset.get("name", "")
+                matched = (asset.get("digest") or "").lower() == f"sha256:{local_sha}"
+                if not matched and self._asset_matches_platform(name):
+                    url = asset.get("browser_download_url")
+                    data = self._download_bytes(url) if url else None
+                    extracted = self._extract_and_find_binary(data, name) if data else None
+                    if extracted:
+                        matched = hashlib.sha256(extracted[1]).hexdigest() == local_sha
+                if matched:
+                    result = {
+                        "tag": rel.get("tag_name"),
+                        "release_url": rel.get("html_url"),
+                        "published_at": rel.get("published_at"),
+                        "asset": name,
+                        "sha256": local_sha,
+                    }
+                    break
+            if result:
+                break
+
+        cache[str(p)] = result
+        return result
+
+    def _check_snowcopy_releases(self, selected_tools: list[str]) -> bool:
+        """Verify every selected snowcopy binary against the published releases.
+
+        The result is recorded in each dataset's metadata (`snowcopy_release`). Unreleased
+        builds are still benchmarked and uploaded; snowgraph leaves them off the website.
+        Returns True when every selected snowcopy is a published release.
+        """
+        self._snowcopy_release_info = {}
+        snowcopy_values = [t for t in selected_tools if self.resolve_base(t) == "snowcopy"]
+        if not snowcopy_values:
+            return True
+        all_released = True
+        for value in snowcopy_values:
+            path = self.resolve_path(value)
+            if not path:
+                all_released = False
+                continue
+            if self.dry_run:
+                print(f"[DRY-RUN] Would verify {path} against {SNOWCOPY_RELEASES_API}")
+                continue
+            print(f"Verifying snowcopy binary against published GitHub releases: {path}")
+            info = self.verify_snowcopy_release(path)
+            self._snowcopy_release_info[Path(path).name] = info or {
+                "tag": None, "sha256": self._sha256_of_file(Path(path)) if Path(path).exists() else None,
+            }
+            if info:
+                print(f"  Released build: {info['tag']} ({info['asset']}, sha256 {info['sha256'][:12]}...)")
+            else:
+                all_released = False
+                print("  UNRELEASED build: it does not match any published Snowcopy release.\n"
+                      "  Results are uploaded but marked as unreleased, and will not be shown on the website.")
+        return all_released
+
+    def _tool_binaries(self, tools: list[str]) -> list[dict]:
+        """SHA-256 of every binary used in the run (selected tools plus hyperfine)."""
+        cache = getattr(self, "_binary_sha_cache", None)
+        if cache is None:
+            cache = self._binary_sha_cache = {}
+        entries: list[tuple[str, str | None]] = [(self.resolve_base(t), self.resolve_path(t)) for t in tools]
+        entries.append(("hyperfine", self.tools_paths.get("hyperfine")))
+        out, seen = [], set()
+        for base, path in entries:
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            p = Path(path)
+            if path not in cache:
+                try:
+                    cache[path] = self._sha256_of_file(p) if p.is_file() else None
+                except Exception:
+                    cache[path] = None
+            # File name only: full paths can reveal account/project details
+            out.append({"tool": base, "file": p.name, "sha256": cache[path]})
+        return out
+
     def _write_dataset_metadata(self,
                                 report_dir: Path,
                                 test_name: str,
@@ -1948,10 +2070,15 @@ class BenchmarkingApp:
                                 tools: list[str],
                                 commands: list[str],
                                 start_time: datetime.datetime,
-                                end_time: datetime.datetime) -> Path:
+                                end_time: datetime.datetime,
+                                status: str = "completed",
+                                failure_reason: str | None = None) -> Path:
         meta = {
             "test": test_name,
             "mode": mode,
+            # "completed" or "failed". Failed runs are uploaded too, but never shown on the website.
+            "status": status,
+            "failure_reason": failure_reason,
             "bucket": bucket,
             "start": start_time.isoformat(),
             "end": end_time.isoformat(),
@@ -1963,6 +2090,9 @@ class BenchmarkingApp:
                 "python": platform.python_version(),
             },
             "tools": self._get_tool_versions(tools),
+            "tool_binaries": self._tool_binaries(tools),
+            # Per snowcopy binary: matching GitHub release (tag None = unreleased build)
+            "snowcopy_release": getattr(self, "_snowcopy_release_info", None) or None,
             "commands": commands,
             "staging_dir": str(self.upload_staging_dir) if self.upload_staging_dir else None,
             "staging_memory_based": bool(self._is_memory_mapped_dir(self.upload_staging_dir)),
@@ -1974,54 +2104,135 @@ class BenchmarkingApp:
             print(f"Warning: failed to write metadata for {test_name}: {e}")
         return meta_path
 
+    def _rclone_upload_files(self, files: list[Path], dest: str, always: bool = False) -> bool:
+        """Copy each file to <dest>/<file name> with rclone (one call per file, like the original uploads)."""
+        rclone_bin = self.tools_paths.get("rclone")
+        if not rclone_bin:
+            print("rclone not available; cannot upload reports.")
+            return False
+        cmd = [rclone_bin, "--config", self.rclone_config_path, "copy", "--s3-disable-http2"]
+        if always:
+            # Re-uploads must replace damaged objects even if size/modtime look unchanged
+            cmd.append("--ignore-times")
+        success = True
+        for f in files:
+            try:
+                res = subprocess.run(cmd + [str(f), f"{dest}/{f.name}"], capture_output=True, text=True)
+                if res.returncode != 0:
+                    print(f"Upload failed for {f.name}: {res.stderr.strip() or res.stdout.strip()}")
+                    success = False
+            except Exception as e:
+                print(f"Upload error for {f.name}: {e}")
+                success = False
+        return success
+
+    def _archive_reports(self, files: list[Path], archive_dir: Path) -> None:
+        """Keep a local copy of the uploaded files plus a manifest with their sha256."""
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {"files": {}}
+        for f in files:
+            shutil.copy2(f, archive_dir / f.name)
+            manifest["files"][f.name] = self._sha256_of_file(archive_dir / f.name)
+        (archive_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    def _record_upload_result(self, archive_dir: Path, success: bool) -> None:
+        """Append an upload attempt (time + success) to the folder's manifest."""
+        manifest_path = archive_dir / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {"files": {}}
+        manifest.setdefault("uploads", []).append({
+            "time": datetime.datetime.now().isoformat(timespec="seconds"),
+            "success": success,
+        })
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
     def _upload_completed_dataset_reports(self,
                                           report_dir: Path,
                                           test_name: str,
                                           machine: str,
                                           run_timestamp: str) -> bool:
-        """Upload the dataset's report artifacts to the lumi-o 'snowplow-complete-benchmarks' bucket.
+        """Upload the dataset's report artifacts to the lumi-o results bucket.
 
         Layout: lumio:snowplow-complete-benchmarks/<machine>/<test_name>/<run_timestamp>/
+        The files are first copied to UPLOAD_ARCHIVE_DIR with the same layout, so they can
+        be re-uploaded later with `--mode reupload`.
         """
-        rclone_bin = self.tools_paths.get("rclone")
-        if not rclone_bin:
-            print("rclone not available; skipping upload of completed reports.")
-            return False
+        rel = Path(machine) / self._sanitize_path_part(test_name) / run_timestamp
+        dest = f"{RCLONE_CONFIG_NAME}:{RESULTS_BUCKET}/{rel.as_posix()}"
         if self.dry_run:
-            print(f"[DRY-RUN] Would upload reports for {test_name} to {RCLONE_CONFIG_NAME}:snowplow-complete-benchmarks/{machine}/{test_name}/{run_timestamp}")
+            print(f"[DRY-RUN] Would archive reports for {test_name} in {UPLOAD_ARCHIVE_DIR / rel} and upload them to {dest}")
             return True
         src_files = [
             report_dir / f"{test_name}.json",
             report_dir / f"{test_name}.md",
             report_dir / f"{test_name}.meta.json",
         ]
-        existing = [str(p) for p in src_files if p.exists()]
+        existing = [p for p in src_files if p.exists()]
         if not existing:
             print(f"No report files found for {test_name} to upload.")
             return False
-        dest = f"{RCLONE_CONFIG_NAME}:snowplow-complete-benchmarks/{machine}/{self._sanitize_path_part(test_name)}/{run_timestamp}"
-        cmd = [
-            rclone_bin,
-            "--config", self.rclone_config_path,
-            "copy",
-            "--s3-disable-http2",
-        ]
-        # Use a temp folder to group copy command (rclone copy requires src dir, but we can pass multiple files with copyto per file)
-        # Fall back to invoking copyto for each file
-        success = True
-        for f in existing:
-            per_cmd = cmd + [f, f"{dest}/{Path(f).name}"]
-            try:
-                res = subprocess.run(per_cmd, capture_output=True, text=True)
-                if res.returncode != 0:
-                    print(f"Upload failed for {Path(f).name}: {res.stderr.strip() or res.stdout.strip()}")
-                    success = False
-            except Exception as e:
-                print(f"Upload error for {Path(f).name}: {e}")
-                success = False
+        archive_dir = UPLOAD_ARCHIVE_DIR / rel
+        try:
+            self._archive_reports(existing, archive_dir)
+        except Exception as e:
+            print(f"Warning: could not archive reports locally in {archive_dir}: {e}")
+        success = self._rclone_upload_files(existing, dest)
+        try:
+            self._record_upload_result(archive_dir, success)
+        except Exception:
+            pass
         if success:
-            print(f"Uploaded reports for {test_name} to {dest}")
+            print(f"Uploaded reports for {test_name} to {dest} (local copy: {archive_dir})")
+        else:
+            print(f"Upload of {test_name} failed; re-upload later with: snowbench --mode reupload --archive-path {rel.as_posix()}")
         return success
+
+    def reupload_archive(self, subpath: str | None = None) -> int:
+        """Re-upload archived reports (all, or those under `subpath`) to the results bucket.
+
+        Each archived folder is checked against its manifest first, so a damaged local copy
+        is reported instead of being uploaded.
+        """
+        base = UPLOAD_ARCHIVE_DIR / subpath if subpath else UPLOAD_ARCHIVE_DIR
+        if not base.exists():
+            print(f"Nothing to re-upload: {base} does not exist.")
+            return 1
+        folders = sorted({m.parent for m in base.rglob("manifest.json")})
+        if not folders:
+            print(f"No archived uploads found under {base}.")
+            return 1
+        failures = 0
+        for folder in folders:
+            rel = folder.relative_to(UPLOAD_ARCHIVE_DIR)
+            try:
+                manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+            except Exception as e:
+                print(f"SKIP {rel.as_posix()}: unreadable manifest ({e})")
+                failures += 1
+                continue
+            files, damaged = [], []
+            for name, sha in (manifest.get("files") or {}).items():
+                f = folder / name
+                if not f.exists() or self._sha256_of_file(f) != sha:
+                    damaged.append(name)
+                files.append(f)
+            if damaged:
+                print(f"SKIP {rel.as_posix()}: local copy missing or changed: {', '.join(damaged)}")
+                failures += 1
+                continue
+            dest = f"{RCLONE_CONFIG_NAME}:{RESULTS_BUCKET}/{rel.as_posix()}"
+            if self.dry_run:
+                print(f"[DRY-RUN] Would re-upload {len(files)} file(s) to {dest}")
+                continue
+            ok = self._rclone_upload_files(files, dest, always=True)
+            self._record_upload_result(folder, ok)
+            print(f"{'OK  ' if ok else 'FAIL'} {rel.as_posix()}")
+            if not ok:
+                failures += 1
+        print(f"Re-upload finished: {len(folders) - failures} of {len(folders)} folder(s) uploaded.")
+        return 0 if failures == 0 else 1
 
     def execute_test_run(
         self,
@@ -2191,6 +2402,8 @@ class BenchmarkingApp:
 
         else:
             all_successful = True
+            # Recorded in the metadata; snowgraph only publishes runs with released snowcopy builds
+            self._check_snowcopy_releases(selected_tools)
             for test_name in selected_tests:
                 source_path = tests_map[test_name]
                 # Track per-dataset start time for metadata
@@ -2205,7 +2418,7 @@ class BenchmarkingApp:
                 else:
                     per_test_bucket = self.get_bucket_name()
 
-                if not self.run_benchmark(
+                ok = self.run_benchmark(
                     test_name,
                     source_path,
                     selected_tools,
@@ -2214,38 +2427,41 @@ class BenchmarkingApp:
                     run_reports_dir,
                     mode,
                     bucket=per_test_bucket,
-                ):
+                )
+                if not ok:
                     all_successful = False
-                else:
-                    # Successful dataset -> write metadata and upload
-                    try:
-                        _ds_end = datetime.datetime.now()
-                        # Write metadata next to the report files
-                        if self._last_report_dir is None:
-                            self._last_report_dir = run_reports_dir
-                        if self._last_commands is None:
-                            self._last_commands = []
-                        self._write_dataset_metadata(
-                            report_dir=self._last_report_dir,
-                            test_name=test_name,
-                            mode=mode,
-                            bucket=per_test_bucket or "",
-                            tools=selected_tools,
-                            commands=self._last_commands,
-                            start_time=_ds_start,
-                            end_time=_ds_end,
-                        )
-                        # Upload only this dataset's artifacts
-                        machine = self._get_machine_id()
-                        run_ts = run_reports_dir.name if run_reports_dir else datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                        self._upload_completed_dataset_reports(
-                            report_dir=self._last_report_dir,
-                            test_name=test_name,
-                            machine=machine,
-                            run_timestamp=run_ts,
-                        )
-                    except Exception as e:
-                        print(f"Warning: post-dataset upload failed for {test_name}: {e}")
+                # Every dataset run is recorded and uploaded, failed ones included.
+                # The metadata `status` marks failures; snowgraph never publishes them.
+                try:
+                    _ds_end = datetime.datetime.now()
+                    if self._last_report_dir is None:
+                        self._last_report_dir = run_reports_dir
+                    if self._last_commands is None:
+                        self._last_commands = []
+                    self._write_dataset_metadata(
+                        report_dir=self._last_report_dir,
+                        test_name=test_name,
+                        mode=mode,
+                        bucket=per_test_bucket or "",
+                        tools=selected_tools,
+                        commands=self._last_commands,
+                        start_time=_ds_start,
+                        end_time=_ds_end,
+                        status="completed" if ok else "failed",
+                        failure_reason=None if ok else (self._last_failure_reason or "unknown failure"),
+                    )
+                    if not ok:
+                        print(f"Uploading {test_name} marked as FAILED ({self._last_failure_reason}).")
+                    machine = self._get_machine_id()
+                    run_ts = run_reports_dir.name if run_reports_dir else datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    self._upload_completed_dataset_reports(
+                        report_dir=self._last_report_dir,
+                        test_name=test_name,
+                        machine=machine,
+                        run_timestamp=run_ts,
+                    )
+                except Exception as e:
+                    print(f"Warning: post-dataset upload failed for {test_name}: {e}")
 
             if self.dry_run:
                 repro_cmd = self.generate_reproduction_command(
@@ -2831,6 +3047,8 @@ class BenchmarkingApp:
 
         # Mode
         self.operation_mode = parsed_args.mode or ("download" if parsed_args.buckets else "upload")
+        if self.operation_mode == "reupload":
+            return self.reupload_archive(getattr(parsed_args, "archive_path", None))
         if self.operation_mode == "fetch":
             # Non-interactive fetch is treated as interactive selection for now
             self.prompt_fetch_snowcopy_versions()
@@ -3031,7 +3249,12 @@ class BenchmarkingApp:
     def run_benchmark(self, test_name, source, tools, warmup, runs, report_dir, mode, bucket=None):
         if not self.dry_run:
             print(f"\n--- Running Benchmark: {test_name} ---")
-        
+        # Reset per-test context so a failure never reuses the previous test's details
+        self._last_failure_reason = None
+        self._last_commands = []
+        self._last_test_name = test_name
+        self._last_report_dir = report_dir
+
         commands = []
         # Commands should be strings for hyperfine
         for tool in tools:
@@ -3145,6 +3368,8 @@ class BenchmarkingApp:
                         stage_result = subprocess.run(one_time_stage_cmd, shell=True, env=self.env)
                     if stage_result.returncode != 0:
                         print("Error: one-time staging failed; aborting this test.")
+                        self._last_commands = commands[:]
+                        self._last_failure_reason = f"staging failed (exit code {stage_result.returncode})"
                         return False
                 # No per-run prepare for upload mode; keep cleanup after the whole benchmark
                 prepare_cmd = None
@@ -3208,10 +3433,12 @@ class BenchmarkingApp:
                 # Treat this as an invalid test run and surface a clear message.
                 print("Hyperfine reported a failure (non-zero exit). At least one tool command exited with an error. This run will not be counted.")
                 print(f"See JSON/Markdown output (if any) for details: {report_json} / {report_md}")
+                self._last_failure_reason = f"hyperfine exited with code {result.returncode} (a tool command failed)"
                 return False
             return True
         except Exception as e:
             print(f"Error running hyperfine: {e}")
+            self._last_failure_reason = f"could not run hyperfine: {e}"
             return False
 
     def build_prepare_download_dir_cmd(self, local_dir: str) -> str:
@@ -3596,10 +3823,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-m", "--mode",
-        choices=["upload", "download", "correctness", "fetch"],
+        choices=["upload", "download", "correctness", "fetch", "reupload"],
         type=str.lower,
         default=None,
-        help="Operation mode (upload, download, correctness, fetch). 'fetch' lets you download Snowcopy releases.",
+        help="Operation mode (upload, download, correctness, fetch, reupload). 'fetch' lets you download Snowcopy releases. "
+             "'reupload' uploads the local copy in uploaded_results/ to the results bucket again.",
+    )
+    parser.add_argument(
+        "--archive-path",
+        dest="archive_path",
+        default=None,
+        help="With --mode reupload: only re-upload this part of uploaded_results/, e.g. lyngby/s3_testdata1 "
+             "or lyngby/s3_testdata1/20261130_120000.",
     )
     parser.add_argument(
         "-t", "--tools", "--tool",
@@ -3774,6 +4009,8 @@ def is_non_interactive(parsed_args: argparse.Namespace) -> bool:
     mode = parsed_args.mode
     if not mode:
         return False
+    if mode == "reupload":
+        return True
 
     if not parsed_args.tools:
         return False

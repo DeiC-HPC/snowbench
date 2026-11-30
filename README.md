@@ -67,6 +67,40 @@ Reports & Reproduction
 - Reports are written under `reports/<timestamp>/`.
 - In addition to individual benchmark markdown and JSON files, a top-level `summary.md` is generated with metadata and the exact non-interactive reproduction command.
 
+Uploading results to the results bucket
+- After each dataset (upload/download mode), snowbench uploads its reports to `lumio:snowplow-complete-benchmarks/<machine>/<test>/<timestamp>/`:
+  - `<test>.json` (Hyperfine export), `<test>.md` (Hyperfine markdown) and `<test>.meta.json` (snowbench metadata).
+- Every run is uploaded, including failed ones. Failed runs are marked in the metadata, and the website never shows them (see "Which runs are published" under Snowgraph).
+  - A failed run usually only has `<test>.meta.json`, because Hyperfine stops at the first failing command.
+- Correctness mode does not upload anything.
+- `<test>.meta.json` contains:
+  - `status`: `"completed"` or `"failed"`, and `failure_reason` (e.g. `hyperfine exited with code 1 (a tool command failed)`, `staging failed (exit code 2)`).
+  - `tools`: the version string reported by each tool.
+  - `tool_binaries`: the SHA-256 of every binary used in the run (each selected tool plus Hyperfine). Only file names are stored, never full paths.
+  - `snowcopy_release`: per snowcopy binary, the GitHub release it matches (`tag`, `release_url`, `asset`, `sha256`), or `tag: null` for an unreleased build.
+  - `commands`, start/end time, machine id, staging info, and OS details. The OS details are never published; see "Security" under Snowgraph.
+
+Snowcopy release verification
+- Before a benchmark starts, every selected snowcopy binary is checked against the published releases at https://github.com/DeiC-HPC/Snowcopy/releases.
+  - The binary's SHA-256 is compared with the snowcopy binary inside the release archive for this platform. The archive is downloaded and unpacked for the check.
+  - If the file name names a release (`snowcopy-<tag>[.exe]`), only that release is checked; otherwise all releases are tried.
+  - Any published, non-draft release counts. All Snowcopy releases so far are marked as pre-release on GitHub, so that flag is ignored.
+- Unreleased builds (local or development builds) can still be benchmarked, and their results are uploaded. They are recorded with `tag: null` and are not shown on the website.
+- If GitHub cannot be reached, the binary cannot be verified and is treated as unreleased. Make sure the test machine can reach `api.github.com` and `github.com`.
+
+Local copy of uploaded results & re-uploading
+- Before uploading, snowbench copies the files to `uploaded_results/<machine>/<test>/<timestamp>/`, the same layout as in the bucket. Failed runs are copied too.
+- Each folder has a `manifest.json` with the SHA-256 of every file and a log of upload attempts (time and success). The manifest itself is not uploaded.
+- If an upload fails, snowbench prints the command to retry it.
+- To restore damaged or missing data in the bucket, re-upload from the local copy (uses the same S3 credentials as a normal run):
+  - Everything: `python run_snowbench.py --mode reupload`
+  - One test: `python run_snowbench.py --mode reupload --archive-path lyngby/s3_testdata1`
+  - One run: `python run_snowbench.py --mode reupload --archive-path lyngby/s3_testdata1/20261130_120000`
+- Before sending a folder, the local files are checked against the manifest. A missing or changed local file is reported, and that folder is skipped, so a damaged local copy never overwrites the bucket.
+- Re-uploads always overwrite the objects in the bucket (rclone `--ignore-times`), and use the same object paths as the original upload, so Snowgraph never counts a run twice.
+- Only uploads made after this feature was added are in `uploaded_results/`. Older runs are still in `reports/`, but without a manifest, so `reupload` does not pick them up.
+- `reports/` and `uploaded_results/` are in `.gitignore`: the metadata contains OS/kernel details and must never be committed.
+
 Notes for maintainers
 - The builder (build_deploy_script.py) assembles deploy_script.py by embedding a ZIP of the snowbench/ directory as base64 inside a Python template. Keep comments in the template simple—avoid multi-line comments that could break quoting once inlined.
 - If you add large files into snowbench/, they will be embedded into deploy_script.py and increase its size accordingly. Vendored deps are already included.
@@ -129,8 +163,20 @@ Troubleshooting build issues
   Notes on parsing & aggregation
   - The generator understands snowbench’s Hyperfine exports: for each dataset it expects `<dataset>.json` (Hyperfine export) and `<dataset>.meta.json` (written by snowbench) in the same folder.
   - Warmup runs are not included in Hyperfine’s `times` array, so only measured runs are graphed.
-  - Dataset size and file count are static per dataset and embedded from snowbench’s known sets.
-  - On the website, users can toggle whether to aggregate multiple identical parameter sets (same dataset, tool, version, params) or view them separately.
+  - Dataset size and file count are static per dataset and embedded from snowbench’s known sets (`snowgraph/parsers/hyperfine.py`).
+  - Each timestamped folder is one session. The website can combine sessions, show only the latest, or put them side by side.
+
+  Which runs are published
+  - snowbench uploads every run, but `build`/`all` only put a run into `docs/benchmarks.json` when all of these hold (`snowgraph/eligibility.py`):
+    1. The run completed without failure (`status` is `"completed"`).
+    2. rclone, s5cmd and snowcopy were all benchmarked in the run, each with measured times.
+    3. Every snowcopy binary in the run matched a published GitHub release (`snowcopy_release` has a `tag`).
+  - Runs uploaded before snowbench recorded `status`/`snowcopy_release` (including the converted Karolina data) have neither field and are accepted. At that time only successful runs were uploaded, and all of them report snowcopy 0.1.5.
+  - After a build, Snowgraph prints how many runs were published and why each excluded run was left out, e.g. `run failed: …`, `missing tools: s5cmd`, `unreleased snowcopy build: …`.
+
+  Security
+  - `docs/benchmarks.json` is public. The OS and kernel details from `*.meta.json` are never published: `snowgraph/sanitize.py` removes them from the dataset, and the build fails if any of those values would still end up in the output.
+  - Keep `config.json`, `rclone.conf` and `.cache/` out of git (they are in `.gitignore`).
 
   Static site (GitHub Pages)
   - The static site lives in `docs/` and loads `docs/benchmarks.json`.
@@ -138,3 +184,8 @@ Troubleshooting build issues
     - In repo settings → Pages: set Source = Deploy from a branch; Branch = `main` (or default), Folder = `/docs`.
     - Ensure `docs/index.html` (landing/methodology), `docs/benchmarks.html`, `docs/app.js`, `docs/landing.js`, `docs/machines.js`, and `docs/benchmarks.json` are present on the default branch.
     - GitHub allows Pages from private repos to be publicly accessible.
+  - Pages:
+    - `index.html`: landing page with the test machines (maps and distance to LUMI-O), methodology and test data. Each machine links to its results for the newest snowcopy version.
+    - `benchmarks.html`: the charts. Supports deep links: `benchmarks.html?machine=<id>&version=<snowcopy version>`.
+  - To add or change a test machine on the landing page, edit `docs/machines.js`. The `id` must match the machine id in the data (the bucket suffix, in lowercase).
+  - `docs/TestHelper.java` generates the test datasets; the landing page links to it.

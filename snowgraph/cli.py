@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .s3_sync import sync_public_bucket
 from .collector import collect_reports
+from .eligibility import ExclusionLog
 from .visual_data import build_visual_dataset
 from .sanitize import sanitize_for_publication
 
@@ -80,7 +81,9 @@ def main(argv=None) -> int:
     if args.cmd == "build":
         root = Path(args.root)
         out = Path(args.out)
-        records = collect_reports(root)
+        log = ExclusionLog()
+        records = collect_reports(root, log)
+        print(log.summary())
         dataset = build_visual_dataset(records, min_runs=args.min_runs)
         # Never publish OS/kernel details from the benchmark metadata
         dataset = sanitize_for_publication(dataset, root)
@@ -93,7 +96,9 @@ def main(argv=None) -> int:
     if args.cmd == "all":
         dest = Path(args.dest)
         sync_public_bucket(args.bucket, args.prefix, dest)
-        records = collect_reports(dest)
+        log = ExclusionLog()
+        records = collect_reports(dest, log)
+        print(log.summary())
         dataset = build_visual_dataset(records, min_runs=args.min_runs)
         # Never publish OS/kernel details from the benchmark metadata
         dataset = sanitize_for_publication(dataset, dest)

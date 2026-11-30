@@ -2,8 +2,9 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .eligibility import ExclusionLog
 from .parsers.default_json import try_parse_report
-from .parsers.hyperfine import try_parse_hyperfine
+from .parsers.hyperfine import find_meta_path, try_parse_hyperfine
 
 # Each benchmark execution writes into a timestamped folder, e.g.
 # <machine>/<test>/20261127_085450/<test>.json/<test>.json
@@ -22,11 +23,11 @@ def _session_from_path(path: Path, root: Path) -> Optional[str]:
     return None
 
 
-def collect_reports(root: Path) -> List[Dict]:
+def collect_reports(root: Path, log: Optional[ExclusionLog] = None) -> List[Dict]:
     """Walk the root directory and collect normalized run records.
 
-    Currently parses JSON files via the default parser. Can be extended with
-    additional parsers as needed.
+    snowbench reports (hyperfine JSON + meta) are filtered by snowgraph.eligibility;
+    other JSON files go through the default parser.
     """
     records: List[Dict] = []
 
@@ -35,8 +36,16 @@ def collect_reports(root: Path) -> List[Dict]:
 
     for path in root.rglob("*.json"):
         session = _session_from_path(path, root)
+        # snowbench metadata files are read together with their report, never on their own
+        if path.name.endswith(".meta.json"):
+            continue
         # Prefer hyperfine+meta pairs when available
-        hf = list(try_parse_hyperfine(path))
+        has_meta = find_meta_path(path) is not None
+        hf = list(try_parse_hyperfine(path, log))
+        if has_meta and not hf:
+            # A snowbench report that is excluded (or unreadable) must not fall through
+            # to the default parser
+            continue
         if hf:
             # Infer machine name from first component under root
             machine = None

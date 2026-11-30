@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
-from typing import Dict, Iterable, List
+from typing import Dict, Iterable, List, Optional
+
+from ..eligibility import ExclusionLog, check_run
 
 
 # Static dataset metadata (size in GiB, file count) from snowbench.py precomputed stats
@@ -49,11 +51,24 @@ def _infer_tool_from_command(cmd: str) -> str:
     return "unknown"
 
 
-def try_parse_hyperfine(report_json_path: Path) -> Iterable[Dict]:
+def find_meta_path(report_json_path: Path) -> Optional[Path]:
+    """Return the sibling `<test>.meta.json` of a hyperfine report, if there is one."""
+    if report_json_path.suffix.lower() != ".json" or report_json_path.name.endswith(".meta.json"):
+        return None
+    stem = report_json_path.stem
+    meta_path = report_json_path.with_name(f"{stem}.meta.json")
+    if meta_path.exists():
+        return meta_path
+    alt_meta_file = report_json_path.parent.parent / f"{stem}.meta.json" / f"{stem}.meta.json"
+    return alt_meta_file if alt_meta_file.exists() else None
+
+
+def try_parse_hyperfine(report_json_path: Path, log: Optional[ExclusionLog] = None) -> Iterable[Dict]:
     """Parse a hyperfine export JSON and its sibling meta file into records.
 
     Expects files named `<test>.json` with a sibling `<test>.meta.json`.
-    Yields one record per measured run across all tools/variants.
+    Yields one record per measured run across all tools/variants. Runs that must not be
+    published (see snowgraph.eligibility) yield nothing and are recorded in `log`.
     """
     if report_json_path.suffix.lower() != ".json":
         return []
@@ -82,6 +97,16 @@ def try_parse_hyperfine(report_json_path: Path) -> Iterable[Dict]:
     # hyperfine structure: {"results": [{"command": str, "times": [float, ...], ...}, ...]}
     results: List[Dict] = report.get("results") or []
     if not isinstance(results, list) or not results:
+        return []
+
+    tools_with_times = [
+        _infer_tool_from_command(r.get("command", "")) for r in results
+        if isinstance(r.get("times"), list) and r.get("times")
+    ]
+    publish, reason = check_run(meta, tools_with_times)
+    if log is not None:
+        log.add(str(report_json_path), publish, reason)
+    if not publish:
         return []
 
     # dataset name = test name from file stem

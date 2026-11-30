@@ -945,11 +945,30 @@ async function init() {
   if (sessionsSel) sessionsSel.addEventListener('change', refresh);
   if (trimChk) trimChk.addEventListener('change', refresh);
 
+  // Keep the URL in sync so views can be linked to (e.g. from the landing page)
+  function syncUrl() {
+    const p = new URLSearchParams();
+    p.set('machine', machineSel.value);
+    if (versionSel && versionSel.value) p.set('version', versionSel.value);
+    history.replaceState(null, '', `${location.pathname}?${p.toString()}${location.hash}`);
+  }
+  for (const sel of [machineSel, datasetSel, versionSel]) {
+    if (sel) sel.addEventListener('change', syncUrl);
+  }
+
   if (machines.length > 0) {
-    machineSel.selectedIndex = 0;
+    // Optional deep link: ?machine=<id>&version=<snowcopy version>
+    const params = new URLSearchParams(location.search);
+    const wantMachine = params.get('machine');
+    const wantVersion = params.get('version');
+    const machineOpts = Array.from(machineSel.options).map(o => o.value);
+    machineSel.selectedIndex = Math.max(0, machineOpts.indexOf(wantMachine));
     refreshDatasetsForMachine();
     datasetSel.selectedIndex = 0; // All datasets by default
     refreshVersions();
+    if (versionSel && wantVersion && Array.from(versionSel.options).some(o => o.value === wantVersion)) {
+      versionSel.value = wantVersion;
+    }
     refresh();
   }
 }

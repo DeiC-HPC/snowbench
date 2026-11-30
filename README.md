@@ -136,5 +136,5 @@ Troubleshooting build issues
   - The static site lives in `docs/` and loads `docs/benchmarks.json`.
   - To publish via GitHub Pages for a private repository:
     - In repo settings → Pages: set Source = Deploy from a branch; Branch = `main` (or default), Folder = `/docs`.
-    - Ensure `docs/index.html`, `docs/app.js`, and `docs/benchmarks.json` are present on the default branch.
+    - Ensure `docs/index.html` (landing/methodology), `docs/benchmarks.html`, `docs/app.js`, `docs/landing.js`, `docs/machines.js`, and `docs/benchmarks.json` are present on the default branch.
     - GitHub allows Pages from private repos to be publicly accessible.

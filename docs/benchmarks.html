@@ -8,7 +8,11 @@
     <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
     <style>
       body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 0; padding: 0; }
-      header { padding: 16px 20px; background: #0b132b; color: #fff; }
+      header { padding: 16px 20px; background: #0b132b; color: #fff; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+      nav.site-nav { display: flex; gap: 4px; }
+      nav.site-nav a { color: #cbd5e1; text-decoration: none; padding: 6px 12px; border-radius: 6px; font-size: 14px; }
+      nav.site-nav a:hover { background: rgba(255,255,255,0.1); color: #fff; }
+      nav.site-nav a[aria-current="page"] { background: #fff; color: #0b132b; font-weight: 600; }
       main { padding: 16px 20px; }
       .controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
       .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 18px; }
@@ -30,8 +34,14 @@
   </head>
   <body>
     <header>
-      <h1 style="margin:0; font-size: 20px;">Snowgraph Benchmarks</h1>
-      <div id="subtitle" class="muted"></div>
+      <div>
+        <h1 style="margin:0; font-size: 20px;">Snowgraph Benchmarks</h1>
+        <div id="subtitle" class="muted"></div>
+      </div>
+      <nav class="site-nav" aria-label="Site">
+        <a href="index.html">Overview &amp; methodology</a>
+        <a href="benchmarks.html" aria-current="page">Benchmarks</a>
+      </nav>
     </header>
     <main>
       <div class="controls">
@@ -67,7 +77,7 @@
         </label>
         <span id="legend"></span>
       </div>
-      <div class="muted">All measured runs shown • Red diamond = average</div>
+      <div class="muted">All measured runs shown • Red diamond = average • <a href="index.html#methodology">How these are measured</a></div>
       <section id="section_upload" class="direction-section">
         <h2>Upload</h2>
         <div id="plots" class="grid"></div>

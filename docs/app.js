@@ -638,9 +638,8 @@ function renderPageForMachine(machine, data, mode, datasetFilter = '__all__', ve
       hovertemplate: `${ylabel.split('(')[0].trim()}: %{y}<br>%{x} mean of ${c.values.length} runs<extra></extra>`,
     }));
     const layout = {
-      title: `${mode === 'throughput' ? 'Throughput' : 'Runtime'} — ${ds}${dirSuffix}`,
       yaxis: yAxisWithHeadroom(ylabel, consolidated), xaxis: { type: 'category' }, showlegend: false,
-      margin: { t: 36, r: 12, b: 40, l: 60 },
+      margin: { t: 16, r: 12, b: 40, l: 60 },
     };
     Plotly.newPlot(id, [...traces, ...scatter, ...means], layout, { responsive: true });
     requestAnimationFrame(() => scheduleResizeAll());
@@ -835,9 +834,8 @@ function renderPageForAllMachines(data, mode, datasetFilter = '__all__', version
       hovertemplate: `${ylabel.split('(')[0].trim()}: %{y}<br>%{x} mean<extra></extra>`,
     }));
     const layout = {
-      title: `${mode === 'throughput' ? 'Throughput' : 'Runtime'} — ${blk.ds} (per-machine means)${dirSuffix}`,
       yaxis: yAxisWithHeadroom(ylabel, consolidated), xaxis: { type: 'category' }, showlegend: false,
-      margin: { t: 36, r: 12, b: 40, l: 60 },
+      margin: { t: 16, r: 12, b: 40, l: 60 },
     };
     Plotly.newPlot(id, [...traces, ...scatter, ...means], layout, { responsive: true });
     requestAnimationFrame(() => scheduleResizeAll());

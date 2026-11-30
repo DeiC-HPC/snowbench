@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Snowgraph Benchmarks · Overview &amp; methodology</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 0; padding: 0; color: #111827; line-height: 1.5; }
+      header { padding: 16px 20px; background: #0b132b; color: #fff; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+      header h1 { margin: 0; font-size: 20px; }
+      nav.site-nav { display: flex; gap: 4px; }
+      nav.site-nav a { color: #cbd5e1; text-decoration: none; padding: 6px 12px; border-radius: 6px; font-size: 14px; }
+      nav.site-nav a:hover { background: rgba(255,255,255,0.1); color: #fff; }
+      nav.site-nav a[aria-current="page"] { background: #fff; color: #0b132b; font-weight: 600; }
+      main { padding: 16px 20px 48px; max-width: 1200px; margin: 0 auto; }
+      h2 { font-size: 20px; margin: 36px 0 12px; padding-bottom: 6px; border-bottom: 2px solid #0b132b; }
+      h3 { font-size: 16px; margin: 20px 0 6px; }
+      .muted { color: #6b7280; font-size: 13px; }
+      .lead { font-size: 16px; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 18px; }
+      .machine-card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; box-shadow: 0 1px 2px rgba(0,0,0,0.03); display: flex; flex-direction: column; gap: 8px; }
+      .machine-card.clickable { cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+      .machine-card.clickable:hover { border-color: #2563eb; box-shadow: 0 2px 8px rgba(37,99,235,0.15); }
+      .machine-head { display: flex; flex-direction: column; }
+      .machine-name { font-size: 17px; font-weight: 600; color: #0b132b; text-decoration: none; }
+      a.machine-name:hover { text-decoration: underline; }
+      .machine-map { height: 180px; border-radius: 6px; overflow: hidden; background: #f3f4f6; }
+      .distance { font-size: 13px; }
+      .specs { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; font-size: 13px; }
+      .specs dt { color: #6b7280; }
+      .specs dd { margin: 0; }
+      .note { margin: 0; }
+      .button { margin-top: auto; align-self: flex-start; background: #0b132b; color: #fff; text-decoration: none; padding: 6px 12px; border-radius: 6px; font-size: 14px; }
+      .button:hover { background: #1e2a4a; }
+      #overview_map { height: 420px; border-radius: 8px; border: 1px solid #e5e7eb; margin-top: 8px; }
+      .map-legend { display: flex; gap: 16px; font-size: 13px; margin-top: 6px; flex-wrap: wrap; }
+      .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+      table { border-collapse: collapse; font-size: 14px; width: 100%; }
+      th, td { text-align: left; padding: 6px 14px 6px 0; border-bottom: 1px solid #e5e7eb; vertical-align: top; }
+      td code { white-space: nowrap; }
+      th { font-weight: 600; color: #374151; }
+      td.num, th.num { text-align: right; }
+      .table-wrap { overflow-x: auto; }
+      ol.steps li, ul.points li { margin-bottom: 6px; }
+      code { background: #f3f4f6; padding: 1px 4px; border-radius: 4px; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Snowgraph Benchmarks</h1>
+      <nav class="site-nav" aria-label="Site">
+        <a href="index.html" aria-current="page">Overview &amp; methodology</a>
+        <a href="benchmarks.html">Benchmarks</a>
+      </nav>
+    </header>
+    <main>
+      <h2 id="machines">Test machines</h2>
+      <p class="muted">Click a machine to see its results for the newest snowcopy version tested on it.</p>
+      <div id="machine_cards" class="grid"></div>
+
+      <div id="overview_map" aria-label="Map of the test machines and the object storage"></div>
+      <div class="map-legend">
+        <span><span class="swatch" style="background:#2563eb"></span>Test machine</span>
+        <span><span class="swatch" style="background:#dc2626"></span>LUMI-O object storage</span>
+      </div>
+
+      <h2 id="methodology">Methodology</h2>
+
+      <ul class="steps">
+        <li>All data is sent to and fetched from <strong>LUMI-O object storage in Kajaani, Finland</strong>.</li>
+        <li>Each test is either upload (local disk → object storage) or
+          download (object storage → local disk). Files are read from and written to the machine's
+          local file system in the default benchmark folder.</li>
+        <li>Every command is timed with <a href="https://github.com/sharkdp/hyperfine">hyperfine</a>.</li>
+        <li>Each tool gets <strong>3 warmup runs</strong> that are not counted, followed by <strong>10 measured runs</strong>.</li>
+        <li>Runtime is the wall-clock time of one run. Throughput is the dataset size divided by that runtime, in GiB/s.</li>
+        <li>The exact command line used for every tool, including all flags, is listed in the Parameters box under each set of charts.</li>
+      </ul>
+
+      <h2 id="data">Test data</h2>
+      <p>The same datasets are used for upload and download:</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Dataset</th><th class="num">Size</th><th class="num">Files</th><th class="num">Avg. file size</th><th>Contents</th><th>Created by</th></tr>
+          </thead>
+          <tbody id="dataset_rows"></tbody>
+        </table>
+      </div>
+      <h3>Recreating the data</h3>
+      <p>
+        The datasets are generated with <a href="TestHelper.java"><code>TestHelper.java</code></a>. Using java a 11+ runtime it can be run with:
+        <code>java TestHelper.java &lt;set&gt;</code>
+      </p>
+      <p style="margin-top:32px"><a class="button" href="benchmarks.html">Go to the benchmarks →</a></p>
+    </main>
+
+    <script src="machines.js"></script>
+    <script src="landing.js"></script>
+  </body>
+</html>

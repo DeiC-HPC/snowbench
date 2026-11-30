@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Snowgraph Benchmarks</title>
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" />
+    <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 0; padding: 0; }
+      header { padding: 16px 20px; background: #0b132b; color: #fff; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+      nav.site-nav { display: flex; gap: 4px; }
+      nav.site-nav a { color: #cbd5e1; text-decoration: none; padding: 6px 12px; border-radius: 6px; font-size: 14px; }
+      nav.site-nav a:hover { background: rgba(255,255,255,0.1); color: #fff; }
+      nav.site-nav a[aria-current="page"] { background: #fff; color: #0b132b; font-weight: 600; }
+      main { padding: 16px 20px; }
+      .controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 18px; }
+      .card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; box-shadow: 0 1px 2px rgba(0,0,0,0.03); }
+      .muted { color: #6b7280; font-size: 12px; }
+      select { padding: 6px 8px; }
+      #legend { font-size: 13px; }
+      .direction-section { margin-top: 24px; }
+      .direction-section h2 { font-size: 18px; margin: 0 0 12px; padding-bottom: 6px; border-bottom: 2px solid #0b132b; }
+      .params { margin-top: 12px; font-size: 13px; }
+      [hidden] { display: none !important; }
+      .card-title { margin: 4px 0 8px 0; }
+      .session-badge { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: #f3f4f6; color: #374151; white-space: nowrap; }
+      .session-badge.multi { background: #fef3c7; color: #92400e; font-weight: 600; }
+      .session-key { font-size: 12px; color: #4b5563; margin-top: 4px; }
+      .session-key span { margin-right: 12px; white-space: nowrap; }
+      .legend-swatch { display:inline-block; width:12px; height:12px; border-radius: 2px; margin-right:6px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1 style="margin:0; font-size: 20px;">Snowgraph Benchmarks</h1>
+        <div id="subtitle" class="muted"></div>
+      </div>
+      <nav class="site-nav" aria-label="Site">
+        <a href="index.html">Overview &amp; methodology</a>
+        <a href="benchmarks.html" aria-current="page">Benchmarks</a>
+      </nav>
+    </header>
+    <main>
+      <div class="controls">
+        <label>
+          Machine:
+          <select id="machine"></select>
+        </label>
+        <label>
+          Mode:
+          <select id="mode">
+            <option value="throughput" selected>Throughput (GiB/s)</option>
+            <option value="runtime">Runtime (seconds)</option>
+          </select>
+        </label>
+        <label>
+          Dataset:
+          <select id="dataset"></select>
+        </label>
+        <label>
+          Snowcopy version:
+          <select id="version"></select>
+        </label>
+        <label>
+          Sessions:
+          <select id="sessions">
+            <option value="combine" selected>Combine all</option>
+            <option value="latest">Latest only</option>
+            <option value="split">Side by side</option>
+          </select>
+        </label>
+        <label title="Drops each tool's slowest 25% of runs (longest runtime / lowest throughput) before plotting">
+          <input type="checkbox" id="trim_slowest" autocomplete="off" /> Exclude slowest 25% per tool
+        </label>
+        <span id="legend"></span>
+      </div>
+      <div class="muted">All measured runs shown • Red diamond = average • <a href="index.html#methodology">How these are measured</a></div>
+      <section id="section_upload" class="direction-section">
+        <h2>Upload</h2>
+        <div id="plots" class="grid"></div>
+        <div id="params_upload" class="card params"></div>
+      </section>
+      <section id="section_download" class="direction-section">
+        <h2>Download</h2>
+        <div id="plots_download" class="grid"></div>
+        <div id="params_download" class="card params"></div>
+      </section>
+    </main>
+
+    <script src="app.js"></script>
+  </body>
+  </html>

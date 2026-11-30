@@ -189,3 +189,9 @@ Troubleshooting build issues
     - `benchmarks.html`: the charts. Supports deep links: `benchmarks.html?machine=<id>&version=<snowcopy version>`.
   - To add or change a test machine on the landing page, edit `docs/machines.js`. The `id` must match the machine id in the data (the bucket suffix, in lowercase).
   - `docs/TestHelper.java` generates the test datasets; the landing page links to it.
+
+  Publishing to DeiC-HPC/snowcopy-benchmarks
+  - `.github/workflows/publish-docs.yml` runs on every push to `master` that changes `docs/` (or manually from the Actions tab). It copies `docs/` to the `gh-pages` branch of https://github.com/DeiC-HPC/snowcopy-benchmarks, replacing what was there.
+  - Before publishing, it checks `docs/benchmarks.json` for OS/kernel keys and stops if any are found.
+  - It needs the repository secret `SNOWCOPY_BENCHMARKS_TOKEN`: a fine-grained personal access token with `Contents: Read and write` on DeiC-HPC/snowcopy-benchmarks only.
+  - In DeiC-HPC/snowcopy-benchmarks → Settings → Pages, set Source = Deploy from a branch, Branch = `gh-pages`, Folder = `/ (root)`.

@@ -1,0 +1,71 @@
+# Publishes the static site in docs/ to the gh-pages branch of
+# DeiC-HPC/snowcopy-benchmarks, which serves it with GitHub Pages.
+#
+# Needs the repository secret SNOWCOPY_BENCHMARKS_TOKEN: a fine-grained personal
+# access token with "Contents: Read and write" on DeiC-HPC/snowcopy-benchmarks only.
+name: Publish docs
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "docs/**"
+      - ".github/workflows/publish-docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-docs
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Last line of defence: never publish OS/kernel details (see snowgraph/sanitize.py)
+      - name: Check benchmarks.json for OS details
+        run: |
+          python - <<'EOF'
+          import json, sys
+          sys.path.insert(0, ".")
+          from snowgraph.sanitize import SENSITIVE_KEYS
+
+          found = []
+          def walk(obj, path="$"):
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      if str(k).lower() in SENSITIVE_KEYS:
+                          found.append(f"{path}.{k}")
+                      walk(v, f"{path}.{k}")
+              elif isinstance(obj, list):
+                  for i, v in enumerate(obj):
+                      walk(v, f"{path}[{i}]")
+
+          with open("docs/benchmarks.json", encoding="utf-8") as f:
+              walk(json.load(f))
+          if found:
+              print("Refusing to publish: sensitive keys in docs/benchmarks.json:")
+              print("\n".join(found[:20]))
+              sys.exit(1)
+          print("docs/benchmarks.json OK")
+          EOF
+
+      - name: Publish to DeiC-HPC/snowcopy-benchmarks
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          personal_token: ${{ secrets.SNOWCOPY_BENCHMARKS_TOKEN }}
+          external_repository: DeiC-HPC/snowcopy-benchmarks
+          publish_branch: gh-pages
+          publish_dir: ./docs
+          force_orphan: true
+          user_name: github-actions[bot]
+          user_email: 41898282+github-actions[bot]@users.noreply.github.com
+          commit_message: "Publish docs from DeiC-HPC/snowbench@${{ github.sha }}"
